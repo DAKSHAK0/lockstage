@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -44,10 +45,18 @@ WHERE w.locktype = 'relation' AND w.relation = 'orders'::regclass
 
 @contextmanager
 def cluster():
+    path = os.environ.get("PATH")
+    tools = ("initdb", "postgres", "psql")
+    missing = [tool for tool in tools if not path or not shutil.which(tool, path=path)]
+    if missing:
+        raise RuntimeError(
+            f"Missing PostgreSQL tools on PATH: {', '.join(missing)}. "
+            "Install PostgreSQL 16 server and client tools and add their bin directory to PATH."
+        )
     # No inherited libpq routing, startup scripts or existing data directories.
     with tempfile.TemporaryDirectory(prefix="plr-", dir="/tmp") as root:
         data = str(Path(root) / "data")
-        env = dict(PATH=os.environ["PATH"], HOME=root, LC_ALL="C")
+        env = dict(PATH=path, HOME=root, LC_ALL="C")
         sp.run(["initdb", "-D", data, "-U", "lab", "-A", "trust",
                 "--no-locale", "-E", "UTF8"], env=env, check=True,
                stdout=sp.DEVNULL, timeout=30)

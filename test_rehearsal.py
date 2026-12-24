@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +19,23 @@ class Guard(unittest.TestCase):
                     rehearsal.main()
                 self.assertEqual(error.exception.code, 2)
                 run.assert_not_called()
+
+    def test_missing_tools_before_cluster_creation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            # A client-only PATH should point out the missing server tools.
+            (Path(folder) / "psql").symlink_to(sys.executable)
+            for env, missing in (({}, "initdb, postgres, psql"),
+                                 ({"PATH": ""}, "initdb, postgres, psql"),
+                                 ({"PATH": folder}, "initdb, postgres")):
+                with self.subTest(env=env):
+                    result = subprocess.run(
+                        [sys.executable, rehearsal.__file__, "--disposable-only"],
+                        env=env, text=True, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(f"Missing PostgreSQL tools on PATH: {missing}.", result.stderr)
+                    self.assertIn("bin directory", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
 
 class Smoke(unittest.TestCase):

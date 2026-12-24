@@ -13,8 +13,15 @@ ALTER TABLE orders ADD COLUMN shipped_at timestamptz;
 
 Use a non-root Linux account with writable /tmp, Python 3.10+ and the
 PostgreSQL 16 server and client binaries (initdb, postgres and psql).
-No Python packages or running service are needed. On Ubuntu 24.04 the
-package is postgresql-16. From the extracted project directory, run
+No Python packages or running service are needed. If the tools are missing
+on Ubuntu 24.04, install them once with
+
+```sh
+sudo apt-get update
+sudo apt-get install -y python3 postgresql-16 postgresql-client-16
+```
+
+From the extracted project directory, run as your regular user
 
 ```sh
 export PATH="/usr/lib/postgresql/16/bin:$PATH"
@@ -22,7 +29,7 @@ python3 rehearsal.py --disposable-only > report.json && cat report.json
 ```
 
 Adjust the first line if your installation lives elsewhere. Use trusted,
-matching binaries. A successful run exits 0 and emits a single JSON object.
+matching binaries. The CLI lists missing tools before creating a cluster. A successful run exits 0 and emits a single JSON object.
 Invalid flags exit 2. A failed rehearsal exits 1 with a diagnostic on stderr.
 Check the exit code before consuming the report.
 
@@ -102,7 +109,7 @@ python3 -m unittest -v test_rehearsal.Guard
 python3 -m unittest -v test_rehearsal.Smoke
 ```
 
-The first test checks argument rejection without a database. The smoke suite runs
+The guard tests check argument rejection and missing tools without a database. The smoke suite runs
 the real CLI with invalid inherited libpq settings and verifies the JSON,
 results, distinct blocker and reader, lock modes and deliberate hold.
 The follow-up test checks uncertain attribution. Two regression tests reject
