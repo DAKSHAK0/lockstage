@@ -1,0 +1,87 @@
+# Lockstage — Postgres Lock Rehearsal
+
+Which read stalls when a migration holds a table lock? Run the same lookup
+before and during an uncommitted schema change in a fresh local cluster.
+
+```sql
+SELECT status FROM orders WHERE id = 42;
+ALTER TABLE orders ADD COLUMN shipped_at timestamptz;
+```
+
+## Quickstart
+
+Use a non-root Linux account with writable /tmp, Python 3.10+ and the
+PostgreSQL 16 server and client binaries (initdb, postgres and psql).
+No Python packages or running service are needed. On Ubuntu 24.04 the
+package is postgresql-16. From the extracted project directory, run
+
+```sh
+export PATH="/usr/lib/postgresql/16/bin:$PATH"
+python3 rehearsal.py --disposable-only > report.json
+cat report.json
+```
+
+Adjust the first line if your installation lives elsewhere. Use trusted,
+matching binaries. A successful run exits 0 and emits a single JSON object.
+Invalid flags exit 2. A failed rehearsal exits 1 with a diagnostic on stderr.
+Check the exit code before consuming the report.
+
+## Reading the result
+
+[Sample JSON](sample.json) was captured on PostgreSQL 16.2.
+
+| Phase | Order status | Blocked by migration | Elapsed |
+| --- | --- | --- | ---: |
+| Control | pending | false | 8.61 ms |
+| Migration | pending | true | 277.98 ms |
+
+The script inserts 1,000 synthetic orders. The control finishes before any
+migration exists, so its reader PID is null. In a second session, the ALTER
+runs inside BEGIN. While that transaction stays open, a new reader repeats
+the lookup. The migration session polls pg_locks for a waiting AccessShareLock
+and its own granted AccessExclusiveLock on orders. It checks pg_blocking_pids
+to confirm that it blocks that reader. The report includes both backend PIDs.
+
+After observing the wait, the script deliberately holds the transaction for
+another 250 ms, then rolls back so the read completes. Without lock evidence
+the run fails. Elapsed time includes client startup, connection and coordination.
+PIDs and durations vary. This demonstrates a lock conflict, not an estimate
+of migration duration or production latency.
+
+## Isolation and limits
+
+The only input is the required disposable-only flag. There is no connection
+string, file import or custom SQL option. Each run initializes an empty
+cluster in a private directory under /tmp, uses its default postgres database
+and disables TCP listening. Clients use that directory's Unix socket, a
+fresh environment and no psql startup files. Local trust authentication
+assumes no untrusted process shares your OS account.
+
+Lock and statement timeouts are 4 and 6 seconds. Idle transactions expire
+after 8 seconds. The observation loop has a 2-second polling window and
+individual session responses have a 7-second deadline. Startup and shutdown
+are bounded separately. Normal completion and Python exception handling
+stop the server and remove its temporary directory. Forced termination
+can leave temporary files or a server behind.
+
+This single-reader example covers one fixed DDL statement. It does not model
+write traffic, rewrites, lock queues or application retry behavior.
+
+## Tests
+
+```sh
+python3 -m unittest -v test_rehearsal.Guard
+python3 -m unittest -v test_rehearsal.Smoke
+```
+
+The first test checks argument rejection without a database. The smoke suite runs
+the real CLI with invalid inherited libpq settings and verifies the JSON,
+results, distinct blocker and reader, lock modes and deliberate hold.
+The failure test sets a 100 ms lock timeout in a separate process and checks
+for exit 1, an empty stdout and a diagnostic naming the query and timeout.
+Run all tests with `python3 -m unittest -v`. The included GitHub Actions workflow
+uses Ubuntu 24.04.
+
+## License
+
+MIT. PostgreSQL is installed separately. No third-party binaries are bundled.
