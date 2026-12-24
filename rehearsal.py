@@ -16,6 +16,7 @@ LOCK_TIMEOUT_MS = 4000
 HOLD_MS = 250
 PORT = "5432"
 LOOKUP = "SELECT status FROM orders WHERE id = 42"
+WRITE = "UPDATE orders SET status = 'sent' WHERE id = 42 RETURNING pg_backend_pid(), status"
 INDEX_DDL = "CREATE INDEX orders_status_idx ON orders(status)"
 DDL = "ALTER TABLE orders ADD COLUMN shipped_at timestamptz"
 FOLLOW_UP = "SET LOCAL work_mem = '4MB'"
@@ -109,11 +110,11 @@ def cluster():
                 server.wait(timeout=3)
 
 
-def exchange(proc, sql, *, terminator=";"):
+def exchange(proc, sql, *, terminator=";", timeout=7):
     """One line of output per request to the psql session."""
     proc.stdin.write(sql + terminator + "\n")
     proc.stdin.flush()
-    if not select.select([proc.stdout], [], [], 7)[0]:
+    if not select.select([proc.stdout], [], [], timeout)[0]:
         raise TimeoutError("psql session stalled")
     line = proc.stdout.readline()
     if not line:
@@ -121,7 +122,7 @@ def exchange(proc, sql, *, terminator=";"):
     return line.strip()
 
 
-def verify_timeout_cleanup(args, env):
+def verify_cleanup(args, env):
     """Check before closing the holder, so disconnect cannot mask a missed rollback."""
     locks = """
         SELECT 'lock', l.pid, l.locktype, l.mode
@@ -172,7 +173,7 @@ def measure(args, env, migration_session=None):
                 )
                 if migration_session is not None:
                     try:
-                        verify_timeout_cleanup(args, env)
+                        verify_cleanup(args, env)
                     except (RuntimeError, OSError) as exc:
                         raise RuntimeError(f"{message} Cleanup failed: {exc}") from exc
                     message += (
@@ -190,19 +191,7 @@ def measure(args, env, migration_session=None):
                 **(evidence or {"reader_pid": None}))
 
 
-def index_control(args, env, holder):
-    """Bracket the read with lock checks in the same uncommitted transaction."""
-    held = """
-        SELECT EXISTS (
-            SELECT FROM pg_locks WHERE pid = pg_backend_pid()
-            AND relation = 'orders'::regclass AND granted AND mode = 'ShareLock'
-        )
-    """
-    if exchange(holder, f"BEGIN; {INDEX_DDL}; {held}") != "t":
-        raise RuntimeError("CREATE INDEX did not hold ShareLock on orders")
-    result = measure(args, env)
-    if exchange(holder, held) != "t":
-        raise RuntimeError("index lock disappeared before lookup completion")
+def release_index(holder):
     clean = """
         ROLLBACK;
         SELECT to_regclass('orders_status_idx') IS NULL AND NOT EXISTS (
@@ -212,19 +201,81 @@ def index_control(args, env, holder):
     """
     if exchange(holder, clean) != "t":
         raise RuntimeError("index control left an index or table lock after rollback")
+
+
+def read_during_write_wait(args, env, holder):
+    # Read live lock state from the holder. SQL text alone cannot establish a wait.
+    wait_sql = """
+        SELECT COALESCE((
+            SELECT json_build_object('writer_pid', pid, 'blocker_pid', pg_backend_pid(),
+                                     'requested', mode, 'wait_start', waitstart)
+            FROM pg_locks WHERE relation = 'orders'::regclass AND locktype = 'relation'
+              AND mode = 'RowExclusiveLock' AND NOT granted AND waitstart IS NOT NULL
+              AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+              AND EXISTS (
+                  SELECT FROM pg_locks h WHERE h.pid = pg_backend_pid()
+                  AND h.relation = 'orders'::regclass AND h.granted AND h.mode = 'ShareLock'
+              )
+        ), 'null'::json)
+    """
+    cmd = args + ["-c", "BEGIN", "-c", WRITE, "-c", "ROLLBACK"]
+    with sp.Popen(cmd, env=env, stdout=sp.PIPE, text=True) as writer:
+        try:
+            deadline = time.monotonic() + 2
+            while writer.poll() is None and (remaining := deadline - time.monotonic()) > 0:
+                wait = json.loads(exchange(holder, wait_sql, timeout=remaining))
+                if wait:
+                    break
+                time.sleep(.02)
+            else:
+                raise RuntimeError("could not confirm the index blocked the writer")
+            result = measure(args, env)
+            if json.loads(exchange(holder, wait_sql, timeout=2)) != wait:
+                raise RuntimeError("writer wait changed before the read completed")
+            release_index(holder)
+            output, _ = writer.communicate(timeout=3)
+            if writer.returncode or output.strip() != f"{wait['writer_pid']}|sent":
+                raise RuntimeError("waiting writer did not update order 42 after index rollback")
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+    verify_cleanup(args, env)
+    wait.pop("wait_start")
+    result["writer"] = dict(wait, blocked_sql=WRITE, blocked_by_migration=True,
+                            result="sent", rollback_verified=True)
+    return result
+
+
+def index_control(args, env, holder, *, with_writer):
+    """Bracket the read with lock checks in the same uncommitted transaction."""
+    held = """
+        SELECT EXISTS (
+            SELECT FROM pg_locks WHERE pid = pg_backend_pid()
+            AND relation = 'orders'::regclass AND granted AND mode = 'ShareLock'
+        )
+    """
+    if exchange(holder, f"BEGIN; {INDEX_DDL}; {held}") != "t":
+        raise RuntimeError("CREATE INDEX did not hold ShareLock on orders")
+    if with_writer:
+        result = read_during_write_wait(args, env, holder)
+    else:
+        result = measure(args, env)
+        if exchange(holder, held) != "t":
+            raise RuntimeError("index lock disappeared before lookup completion")
+        release_index(holder)
     result.update(migration_sql=INDEX_DDL, held="ShareLock", relation="orders",
                   completed_before_rollback=True, rollback_verified=True)
     return result
 
 
-def rehearse(*, with_follow_up=False):
+def rehearse(*, with_follow_up=False, with_writer=False):
     statements = (DDL, FOLLOW_UP) if with_follow_up else (DDL,)
     with cluster() as (args, env):
         sp.run(args + ["-c", SEED], env=env, check=True, timeout=10)
         control = measure(args, env)
         with sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as holder:
             try:
-                index = index_control(args, env, holder)
+                index = index_control(args, env, holder, with_writer=with_writer)
                 pid = int(exchange(holder, "BEGIN; SELECT pg_backend_pid()"))
                 # A psql acknowledgement leaves the last server-side statement intact.
                 for statement in statements:
@@ -269,14 +320,19 @@ def main():
                       help="create and remove a private synthetic cluster")
     parser.add_argument("--with-follow-up", action="store_true",
                         help="run a fixed SET LOCAL after ALTER to show attribution limits")
+    parser.add_argument("--with-writer", action="store_true",
+                        help="read order 42 while an UPDATE waits on the index lock")
     options = parser.parse_args()
+    if options.check_tools and options.with_writer:
+        parser.error("--with-writer requires --disposable-only")
     if options.check_tools and options.with_follow_up:
         parser.error("--with-follow-up requires --disposable-only")
     try:
         if options.check_tools:
             print(json.dumps(check_tools(), indent=2))
             return 0
-        print(json.dumps(rehearse(with_follow_up=options.with_follow_up), indent=2))
+        report = rehearse(with_follow_up=options.with_follow_up, with_writer=options.with_writer)
+        print(json.dumps(report, indent=2))
     except (OSError, RuntimeError, sp.SubprocessError, ValueError) as exc:
         action = "Tool check" if options.check_tools else "Rehearsal"
         print(f"{action} failed: {exc}", file=sys.stderr)

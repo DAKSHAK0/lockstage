@@ -76,6 +76,25 @@ the run fails. Elapsed time includes client startup, connection and coordination
 PIDs and durations vary. This demonstrates a lock conflict, not an estimate
 of migration duration or production latency.
 
+## Read while an update waits
+
+```sh
+python3 rehearsal.py --disposable-only --with-writer
+```
+
+After the ordinary index build finishes, its transaction stays open. A
+separate session tries to update order 42. The lookup returns `pending`
+while the update waits for a `RowExclusiveLock`. Before and after the read,
+the lab verifies the same waiting PID, wait start and blocking session
+against the granted `ShareLock` on orders.
+
+Compare `index_control.blocked_by_migration` (false for the read) with
+`index_control.writer.blocked_by_migration` (true for the update). Rolling
+back the index transaction lets the writer return `sent`. The writer then
+rolls back too. The lab checks that the index is gone, no other client
+holds a lock, and a fresh lookup returns `pending`. This contrast covers
+one update after a regular build, not `CREATE INDEX CONCURRENTLY`.
+
 ## When the last statement is misleading
 
 ```sh
@@ -92,7 +111,7 @@ Use `blocked_by_migration` to detect blocking in either scenario.
 
 ## Isolation and limits
 
-Both scenarios require `--disposable-only`. There is no connection
+All rehearsals require `--disposable-only`. There is no connection
 string, file import or custom SQL option. Each run initializes an empty
 cluster in a private directory under /tmp, uses its default postgres database
 and disables TCP listening. Clients use that directory's Unix socket, a
@@ -107,7 +126,7 @@ stop the server and remove its temporary directory. Forced termination
 can leave temporary files or a server behind.
 
 This single-reader example covers two fixed DDL statements. It does not model
-write traffic, rewrites, lock queues or application retry behavior.
+sustained write traffic, rewrites, lock queues or application retry behavior.
 
 ## Tests
 

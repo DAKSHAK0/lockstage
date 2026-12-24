@@ -14,6 +14,7 @@ class Guard(unittest.TestCase):
     def test_reject_before_launch(self):
         for flags in ([], ["--disp"], ["--with-follow-up"],
                       ["--check-tools", "--with-follow-up"],
+                      ["--with-writer"], ["--check-tools", "--with-writer"],
                       ["--check-tools", "--disposable-only"],
                       ["--disposable-only", "--dsn", "forbidden"]):
             with self.subTest(flags=flags), patch.object(sys, "argv", ["cli", *flags]), \
@@ -92,6 +93,7 @@ class Smoke(unittest.TestCase):
         self.assertEqual(report["query"], rehearsal.LOOKUP)
         control, migration = report["control"], report["migration"]
         index = report["index_control"]
+        self.assertNotIn("writer", index)
         self.assertEqual(index["migration_sql"], "CREATE INDEX orders_status_idx ON orders(status)")
         self.assertEqual(index["held"], "ShareLock")
         self.assertEqual(index["relation"], "orders")
@@ -117,6 +119,29 @@ class Smoke(unittest.TestCase):
         self.assertIn("deliberately waited 250 ms", migration["explanation"])
         self.assertIn(report["query"], migration["explanation"])
         self.assertIn(str(report["lock_timeout_ms"]), migration["explanation"])
+
+    def test_read_completes_during_index_writer_wait(self):
+        result = subprocess.run(
+            [sys.executable, rehearsal.__file__, "--disposable-only", "--with-writer"],
+            text=True, capture_output=True, timeout=60, check=True)
+        index = json.loads(result.stdout)["index_control"]
+        writer = index["writer"]
+        self.assertEqual(index["held"], "ShareLock")
+        self.assertEqual(index["result"], "pending")
+        self.assertFalse(index["blocked_by_migration"])
+        self.assertTrue(index["completed_before_rollback"])
+        self.assertTrue(index["rollback_verified"])
+        self.assertTrue(writer["blocked_by_migration"])
+        self.assertEqual(writer["blocked_sql"], rehearsal.WRITE)
+        self.assertEqual(writer["requested"], "RowExclusiveLock")
+        self.assertNotEqual(writer["writer_pid"], writer["blocker_pid"])
+        self.assertEqual(writer["result"], "sent")
+        self.assertTrue(writer["rollback_verified"])
+
+    def test_compatible_read_cannot_pass_as_blocked_writer(self):
+        with patch.object(rehearsal, "WRITE", "SELECT pg_backend_pid(), 'sent'"):
+            with self.assertRaisesRegex(RuntimeError, "could not confirm the index blocked"):
+                rehearsal.rehearse(with_writer=True)
 
     def test_unlocked_lookup_cannot_pass_as_index_control(self):
         with patch.object(rehearsal, "INDEX_DDL", rehearsal.FOLLOW_UP):
@@ -177,8 +202,8 @@ class Smoke(unittest.TestCase):
                     pid = int(rehearsal.exchange(holder,
                         "BEGIN; LOCK orders IN ACCESS SHARE MODE; SELECT pg_backend_pid()"))
                     with self.assertRaisesRegex(RuntimeError, rf"retained lock .* {pid}\|relation\|AccessShareLock"):
-                        rehearsal.verify_timeout_cleanup(args, env)
+                        rehearsal.verify_cleanup(args, env)
                     rehearsal.exchange(holder, "ROLLBACK; SELECT 1")
-                    rehearsal.verify_timeout_cleanup(args, env)
+                    rehearsal.verify_cleanup(args, env)
                 finally:
                     holder.kill()
