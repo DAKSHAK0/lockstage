@@ -12,7 +12,10 @@ import rehearsal
 
 class Guard(unittest.TestCase):
     def test_reject_before_launch(self):
-        for flags in ([], ["--disp"], ["--with-follow-up"], ["--disposable-only", "--dsn", "forbidden"]):
+        for flags in ([], ["--disp"], ["--with-follow-up"],
+                      ["--check-tools", "--with-follow-up"],
+                      ["--check-tools", "--disposable-only"],
+                      ["--disposable-only", "--dsn", "forbidden"]):
             with self.subTest(flags=flags), patch.object(sys, "argv", ["cli", *flags]), \
                     patch("sys.stderr"), patch.object(rehearsal, "rehearse") as run:
                 with self.assertRaises(SystemExit) as error:
@@ -36,6 +39,45 @@ class Guard(unittest.TestCase):
                     self.assertIn(f"Missing PostgreSQL tools on PATH: {missing}.", result.stderr)
                     self.assertIn("bin directory", result.stderr)
                     self.assertNotIn("Traceback", result.stderr)
+
+    def test_version_checks_never_initialize_a_cluster(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "calls"
+            for name in ("initdb", "postgres", "psql"):
+                tool = Path(folder) / name
+                tool.write_text(
+                    "#!/bin/sh\n"
+                    f'echo "{name} $*" >> "{log}"\n'
+                    f'echo "{name} (PostgreSQL) 16.2 (Ubuntu 16.2-1)"\n'
+                )
+                tool.chmod(0o700)
+
+            def run(flag):
+                log.write_text("")
+                result = subprocess.run(
+                    [sys.executable, rehearsal.__file__, flag], env={"PATH": folder},
+                    text=True, capture_output=True, timeout=6)
+                self.assertEqual(log.read_text().splitlines(),
+                                 ["initdb --version", "postgres --version", "psql --version"])
+                return result
+
+            result = run("--check-tools")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout),
+                             {"initdb": "16.2", "postgres": "16.2", "psql": "16.2"})
+            for command, expected in (
+                ("echo 'psql (PostgreSQL) 15.4'", "psql reports PostgreSQL 15.4"),
+                ("echo 'Python 3.12'", "Unexpected psql --version"),
+                ("exit 17", "Cannot run psql --version"),
+            ):
+                with self.subTest(command=command):
+                    (Path(folder) / "psql").write_text(
+                        f'#!/bin/sh\necho "psql $*" >> "{log}"\n{command}\n')
+                    for flag in ("--check-tools", "--disposable-only"):
+                        result = run(flag)
+                        self.assertEqual(result.returncode, 1)
+                        self.assertEqual(result.stdout, "")
+                        self.assertIn(expected, result.stderr)
 
 
 class Smoke(unittest.TestCase):

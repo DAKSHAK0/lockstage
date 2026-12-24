@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import subprocess as sp
@@ -43,8 +44,8 @@ WHERE w.locktype = 'relation' AND w.relation = 'orders'::regclass
 """
 
 
-@contextmanager
-def cluster():
+def check_tools():
+    """Probe trusted binaries without creating a cluster or connecting to PostgreSQL."""
     path = os.environ.get("PATH")
     tools = ("initdb", "postgres", "psql")
     missing = [tool for tool in tools if not path or not shutil.which(tool, path=path)]
@@ -53,6 +54,30 @@ def cluster():
             f"Missing PostgreSQL tools on PATH: {', '.join(missing)}. "
             "Install PostgreSQL 16 server and client tools and add their bin directory to PATH."
         )
+    versions = {}
+    for tool in tools:
+        try:
+            probe = sp.run([tool, "--version"], env=dict(PATH=path, LC_ALL="C"),
+                           capture_output=True, timeout=3, check=True)
+        except (OSError, sp.SubprocessError) as exc:
+            raise RuntimeError(f"Cannot run {tool} --version. Check PATH. Details: {exc}") from exc
+        banner = probe.stdout.decode("utf-8", errors="replace").strip()
+        match = re.fullmatch(rf"{tool} \(PostgreSQL\) (\d+\.\d+)(?: [^\n]+)?", banner)
+        if not match:
+            raise RuntimeError(f"Unexpected {tool} --version output. Check PATH.")
+        version = match.group(1)
+        if version.split(".")[0] != "16":
+            raise RuntimeError(
+                f"{tool} reports PostgreSQL {version}. Put PostgreSQL 16 first on PATH."
+            )
+        versions[tool] = version
+    return versions
+
+
+@contextmanager
+def cluster():
+    check_tools()
+    path = os.environ["PATH"]
     # No inherited libpq routing, startup scripts or existing data directories.
     with tempfile.TemporaryDirectory(prefix="plr-", dir="/tmp") as root:
         data = str(Path(root) / "data")
@@ -237,15 +262,24 @@ def rehearse(*, with_follow_up=False):
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--disposable-only", action="store_true", required=True,
-                        help="create and remove a private synthetic cluster")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-tools", action="store_true",
+                      help="check PostgreSQL tool versions without starting a cluster")
+    mode.add_argument("--disposable-only", action="store_true",
+                      help="create and remove a private synthetic cluster")
     parser.add_argument("--with-follow-up", action="store_true",
                         help="run a fixed SET LOCAL after ALTER to show attribution limits")
     options = parser.parse_args()
+    if options.check_tools and options.with_follow_up:
+        parser.error("--with-follow-up requires --disposable-only")
     try:
+        if options.check_tools:
+            print(json.dumps(check_tools(), indent=2))
+            return 0
         print(json.dumps(rehearse(with_follow_up=options.with_follow_up), indent=2))
     except (OSError, RuntimeError, sp.SubprocessError, ValueError) as exc:
-        print(f"Rehearsal failed: {exc}", file=sys.stderr)
+        action = "Tool check" if options.check_tools else "Rehearsal"
+        print(f"{action} failed: {exc}", file=sys.stderr)
         return 1
     return 0
 

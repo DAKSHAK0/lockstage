@@ -25,11 +25,18 @@ From the extracted project directory, run as your regular user
 
 ```sh
 export PATH="/usr/lib/postgresql/16/bin:$PATH"
+python3 rehearsal.py --check-tools
 python3 rehearsal.py --disposable-only > report.json && cat report.json
 ```
 
 Adjust the first line if your installation lives elsewhere. Use trusted,
-matching binaries. The CLI lists missing tools before creating a cluster. A successful run exits 0 and emits a single JSON object.
+matching binaries. `--check-tools` runs each tool with `--version` and prints
+the three versions as JSON without starting a cluster or connecting to a
+database. Each tool must report PostgreSQL 16 within three seconds. Minor
+versions may differ. Passing this check does not guarantee cluster startup.
+The rehearsal repeats the check before creating its temporary directory.
+
+A successful run exits 0 and emits a single JSON object.
 Invalid flags exit 2. A failed rehearsal exits 1 with a diagnostic on stderr.
 Check the exit code before consuming the report.
 
@@ -109,7 +116,7 @@ python3 -m unittest -v test_rehearsal.Guard
 python3 -m unittest -v test_rehearsal.Smoke
 ```
 
-The guard tests check argument rejection and missing tools without a database. The smoke suite runs
+The guard tests check argument rejection, missing tools and synthetic version probes without a database. The smoke suite runs
 the real CLI with invalid inherited libpq settings and verifies the JSON,
 results, distinct blocker and reader, lock modes and deliberate hold.
 The follow-up test checks uncertain attribution. Two regression tests reject
