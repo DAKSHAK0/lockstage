@@ -18,6 +18,7 @@ PORT = "5432"
 LOOKUP = "SELECT status FROM orders WHERE id = 42"
 WRITE = "UPDATE orders SET status = 'sent' WHERE id = 42 RETURNING pg_backend_pid(), status"
 INDEX_DDL = "CREATE INDEX orders_status_idx ON orders(status)"
+CONCURRENT_DDL = "CREATE INDEX CONCURRENTLY orders_status_idx ON orders(status)"
 DDL = "ALTER TABLE orders ADD COLUMN shipped_at timestamptz"
 FOLLOW_UP = "SET LOCAL work_mem = '4MB'"
 SEED = """
@@ -234,6 +235,7 @@ def read_during_write_wait(args, env, holder):
     cmd = args + ["-c", "BEGIN", "-c", WRITE, "-c", "ROLLBACK"]
     wait = None
     client_timeout = False
+    started = time.monotonic()
     with sp.Popen(cmd, env=env, stdout=sp.PIPE, stderr=sp.PIPE, text=True) as writer:
         try:
             deadline = time.monotonic() + 2
@@ -261,6 +263,7 @@ def read_during_write_wait(args, env, holder):
             if writer.poll() is None:
                 writer.kill()
 
+    elapsed = round((time.monotonic() - started) * 1000, 2)
     failure = None
     if client_timeout:
         code = "writer_client_timeout"
@@ -287,7 +290,7 @@ def read_during_write_wait(args, env, holder):
         raise RuntimeError("waiting writer did not update order 42 after index rollback")
     wait.pop("wait_start")
     result["writer"] = dict(wait, blocked_sql=WRITE, blocked_by_migration=True,
-                            result="sent", rollback_verified=True)
+                            result="sent", elapsed_ms=elapsed, rollback_verified=True)
     return result
 
 
@@ -313,14 +316,90 @@ def index_control(args, env, holder, *, with_writer):
     return result
 
 
-def rehearse(*, with_follow_up=False, with_writer=False):
+def concurrent_index(args, env, holder):
+    # Keep a pre-existing writer lock without changing order 42. A concurrent
+    # build must wait for this transaction, but another UPDATE can still run.
+    gate = int(exchange(holder, "BEGIN; LOCK orders IN ROW EXCLUSIVE MODE; SELECT pg_backend_pid()"))
+    progress = f"""
+        SELECT json_build_object('builder_pid', p.pid, 'phase', p.phase,
+                                 'held', l.mode, 'waiting_for_pid', p.current_locker_pid)
+        FROM pg_stat_progress_create_index p JOIN pg_locks l
+          ON p.pid = l.pid AND p.relid = l.relation AND p.datid = l.database
+        WHERE p.relid = 'orders'::regclass AND p.command = 'CREATE INDEX CONCURRENTLY'
+          AND p.phase = 'waiting for writers before build'
+          AND p.current_locker_pid = {gate} AND {gate} = ANY(pg_blocking_pids(p.pid))
+          AND l.mode = 'ShareUpdateExclusiveLock' AND l.granted
+    """
+
+    def observe():
+        # Each probe gets a fresh statistics snapshot outside the gate transaction.
+        row = sp.check_output(args + ["-c", progress], env=env, text=True, timeout=2)
+        return json.loads(row) if row.strip() else None
+
+    # CONCURRENTLY requires its own top-level statement, outside BEGIN.
+    with sp.Popen(args + ["-c", CONCURRENT_DDL], env=env, stdout=sp.DEVNULL) as build:
+        try:
+            deadline = time.monotonic() + 2
+            while build.poll() is None and time.monotonic() < deadline:
+                evidence = observe()
+                if evidence:
+                    break
+                time.sleep(.02)
+            else:
+                raise RuntimeError("could not verify concurrent build waiting for the prior writer")
+            reader = measure(args, env)
+            start = time.monotonic()
+            output = sp.check_output(args + ["-c", "BEGIN", "-c", WRITE, "-c", "ROLLBACK"],
+                                     env=env, text=True, timeout=2)
+            elapsed = round((time.monotonic() - start) * 1000, 2)
+            pid, status = output.strip().split("|")
+            if status != "sent" or observe() != evidence:
+                raise RuntimeError("probes did not finish in the same concurrent build wait")
+        finally:
+            # Even a failed observation must release the earlier transaction
+            # before waiting for the builder. The private cluster is disposable.
+            try:
+                exchange(holder, "ROLLBACK; SELECT 1")
+                build.wait(timeout=7)
+            finally:
+                if build.poll() is None:
+                    build.kill()
+        if build.returncode:
+            raise RuntimeError("concurrent index build failed after releasing the prior writer")
+
+    valid = exchange(holder, """
+        SELECT EXISTS (SELECT FROM pg_index WHERE indexrelid = 'orders_status_idx'::regclass
+                       AND indrelid = 'orders'::regclass AND indisready AND indisvalid)
+    """)
+    if valid != "t":
+        raise RuntimeError("concurrent index is not valid and ready")
+    if exchange(holder, "DROP INDEX orders_status_idx; SELECT to_regclass('orders_status_idx') IS NULL") != "t":
+        raise RuntimeError("concurrent index cleanup failed")
+    verify_cleanup(args, env)
+    return dict(evidence, migration_sql=CONCURRENT_DDL, reader=reader,
+                writer=dict(writer_pid=int(pid), result=status, elapsed_ms=elapsed,
+                            blocked_by_migration=False, rollback_verified=True),
+                index_valid_before_drop=True, cleanup_verified=True)
+
+
+def rehearse(*, with_follow_up=False, with_writer=False, compare_indexes=False):
     statements = (DDL, FOLLOW_UP) if with_follow_up else (DDL,)
     with cluster() as (args, env):
         sp.run(args + ["-c", SEED], env=env, check=True, timeout=10)
         control = measure(args, env)
         with sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as holder:
             try:
-                index = index_control(args, env, holder, with_writer=with_writer)
+                index = index_control(args, env, holder, with_writer=with_writer or compare_indexes)
+                if compare_indexes:
+                    ordinary = dict(migration_sql=INDEX_DDL, held=index["held"],
+                                    phase="after build before rollback",
+                                    writer=index["writer"], cleanup_verified=True)
+                    ordinary["reader"] = {
+                        k: index[k] for k in ("result", "elapsed_ms", "blocked_by_migration")
+                    }
+                    return dict(schema_version=1, scenario="compare_indexes", query=LOOKUP,
+                                update=WRITE, control=control, ordinary=ordinary,
+                                concurrent=concurrent_index(args, env, holder))
                 pid = int(exchange(holder, "BEGIN; SELECT pg_backend_pid()"))
                 # A psql acknowledgement leaves the last server-side statement intact.
                 for statement in statements:
@@ -369,7 +448,11 @@ def main():
                         help="read order 42 while an UPDATE waits on the index lock")
     parser.add_argument("--json-errors", action="store_true",
                         help="also emit a JSON error on stdout for exit 1")
+    parser.add_argument("--compare-indexes", action="store_true",
+                        help="compare reads and writes with ordinary and concurrent index creation")
     options = parser.parse_args()
+    if options.compare_indexes and (options.check_tools or options.with_writer or options.with_follow_up):
+        parser.error("--compare-indexes requires --disposable-only and runs its own reader and writer")
     if options.check_tools and options.with_writer:
         parser.error("--with-writer requires --disposable-only")
     if options.check_tools and options.with_follow_up:
@@ -378,7 +461,8 @@ def main():
         if options.check_tools:
             print(json.dumps(check_tools(), indent=2))
             return 0
-        report = rehearse(with_follow_up=options.with_follow_up, with_writer=options.with_writer)
+        report = rehearse(with_follow_up=options.with_follow_up, with_writer=options.with_writer,
+                          compare_indexes=options.compare_indexes)
         print(json.dumps(report, indent=2))
     except (OSError, RuntimeError, sp.SubprocessError, ValueError) as exc:
         action = "Tool check" if options.check_tools else "Rehearsal"

@@ -76,6 +76,34 @@ the run fails. Elapsed time includes client startup, connection and coordination
 PIDs and durations vary. This demonstrates a lock conflict, not an estimate
 of migration duration or production latency.
 
+## Compare ordinary and concurrent index creation
+
+```sh
+python3 rehearsal.py --disposable-only --compare-indexes
+```
+
+This standalone scenario runs both probes on the same 1,000 synthetic rows.
+It includes its own writer and skips the ALTER scenario. Compare
+`reader.elapsed_ms`, `writer.elapsed_ms` and `blocked_by_migration` under
+`ordinary` and `concurrent` in the JSON.
+
+| Observed phase | Lock on orders | Read | Update |
+| --- | --- | --- | --- |
+| Ordinary build finished, transaction open | ShareLock | Returns pending | Waits until rollback |
+| Concurrent build waiting for an earlier writer | ShareUpdateExclusiveLock | Returns pending | Returns sent before the build proceeds |
+
+A separate transaction holds a writer's table lock to make the concurrent
+phase observable. The lab checks the same builder PID, blocker, lock and
+`pg_stat_progress_create_index` phase before and after the probes. Then it
+releases that transaction, checks the completed index is valid and ready,
+and drops it. Both updates roll back. The lab checks for leftover locks
+and reads the original order again.
+
+These timings include client startup and coordination. The ordinary writer
+also waits through the read. This compares lock compatibility in two
+specific phases. It cannot rank build speed or predict production latency,
+and other phases of a concurrent build can still wait.
+
 ## Read while an update waits
 
 ```sh
@@ -153,7 +181,7 @@ are bounded separately. Normal completion and Python exception handling
 stop the server and remove its temporary directory. Forced termination
 can leave temporary files or a server behind.
 
-This single-reader example covers two fixed DDL statements. It does not model
+These examples use fixed DDL on one table. It does not model
 sustained write traffic, rewrites, lock queues or application retry behavior.
 
 ## Tests

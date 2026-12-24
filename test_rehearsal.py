@@ -13,7 +13,9 @@ import rehearsal
 
 class Guard(unittest.TestCase):
     def test_reject_before_launch(self):
-        for flags in ([], ["--disp"], ["--with-follow-up"],
+        for flags in (["--compare-indexes"], ["--check-tools", "--compare-indexes"],
+                      ["--disposable-only", "--compare-indexes", "--with-writer"],
+                      [], ["--disp"], ["--with-follow-up"],
                       ["--check-tools", "--with-follow-up"],
                       ["--with-writer"], ["--check-tools", "--with-writer"],
                       ["--check-tools", "--disposable-only"],
@@ -120,6 +122,35 @@ class Smoke(unittest.TestCase):
         self.assertIn("deliberately waited 250 ms", migration["explanation"])
         self.assertIn(report["query"], migration["explanation"])
         self.assertIn(str(report["lock_timeout_ms"]), migration["explanation"])
+
+    def test_compare_indexes(self):
+        run = subprocess.run(
+            [sys.executable, rehearsal.__file__, "--disposable-only", "--compare-indexes"],
+            timeout=60, text=True, capture_output=True, check=True)
+        report = json.loads(run.stdout)
+        self.assertEqual(report["scenario"], "compare_indexes")
+        ordinary, concurrent = report["ordinary"], report["concurrent"]
+        self.assertEqual(ordinary["held"], "ShareLock")
+        self.assertTrue(ordinary["writer"]["blocked_by_migration"])
+        self.assertEqual(ordinary["writer"]["requested"], "RowExclusiveLock")
+        self.assertEqual(concurrent["held"], "ShareUpdateExclusiveLock")
+        self.assertEqual(concurrent["phase"], "waiting for writers before build")
+        self.assertNotEqual(concurrent["builder_pid"], concurrent["waiting_for_pid"])
+        self.assertFalse(concurrent["writer"]["blocked_by_migration"])
+        self.assertTrue(concurrent["index_valid_before_drop"])
+        for case in (ordinary, concurrent):
+            self.assertTrue(case["cleanup_verified"])
+            self.assertFalse(case["reader"]["blocked_by_migration"])
+            self.assertEqual(case["reader"]["result"], "pending")
+            self.assertEqual(case["writer"]["result"], "sent")
+            self.assertTrue(case["writer"]["rollback_verified"])
+            for client in ("reader", "writer"):
+                self.assertGreaterEqual(case[client]["elapsed_ms"], 0)
+
+    def test_ordinary_lock_wait_cannot_pass_as_concurrent_build(self):
+        with patch.object(rehearsal, "CONCURRENT_DDL", rehearsal.INDEX_DDL):
+            with self.assertRaisesRegex(RuntimeError, "could not verify concurrent build"):
+                rehearsal.rehearse(compare_indexes=True)
 
     def test_read_completes_during_index_writer_wait(self):
         result = subprocess.run(
