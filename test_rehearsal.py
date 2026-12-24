@@ -35,14 +35,33 @@ class Smoke(unittest.TestCase):
         self.assertEqual(migration["result"], "pending")
         self.assertIs(control["blocked_by_migration"], False)
         self.assertIs(migration["blocked_by_migration"], True)
+        self.assertNotIn("blocking_sql", control)
+        self.assertEqual(migration["blocked_sql"], rehearsal.LOOKUP)
+        self.assertEqual(migration["blocking_sql"], rehearsal.DDL)
+        self.assertEqual(migration["relation"], "orders")
+        self.assertEqual(migration["blocker_state"], "idle in transaction")
         self.assertEqual(migration["held"], "AccessExclusiveLock")
         self.assertEqual(migration["requested"], "AccessShareLock")
         self.assertGreater(migration["reader_pid"], 0)
         self.assertGreater(migration["blocker_pid"], 0)
         self.assertNotEqual(migration["reader_pid"], migration["blocker_pid"])
         self.assertGreaterEqual(migration["elapsed_ms"], 250)
+        self.assertIn("deliberately waited 250 ms", migration["explanation"])
         self.assertIn(report["query"], migration["explanation"])
         self.assertIn(str(report["lock_timeout_ms"]), migration["explanation"])
+
+    def test_dont_attribute_a_later_statement_to_the_lock(self):
+        # The same PID still blocks the reader after a second, unrelated statement.
+        with patch.object(rehearsal, "DDL", rehearsal.DDL + "; SET LOCAL work_mem = '4MB'"):
+            with self.assertRaisesRegex(RuntimeError, "observed SQL did not match"):
+                rehearsal.rehearse()
+
+    def test_reject_mismatched_reader_sql(self):
+        # Inject an incorrect query into the evidence for a real lock wait.
+        wrong_reader = rehearsal.OBSERVE.replace("reader.query", "'SELECT 1'")
+        with patch.object(rehearsal, "OBSERVE", wrong_reader):
+            with self.assertRaisesRegex(RuntimeError, "observed SQL did not match"):
+                rehearsal.rehearse()
 
     def test_lock_timeout(self):
         # Override only in this child. Keep the public CLI fixed and disposable.

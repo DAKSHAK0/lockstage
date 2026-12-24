@@ -4,19 +4,23 @@
   "query": "SELECT status FROM orders WHERE id = 42",
   "migration_sql": "ALTER TABLE orders ADD COLUMN shipped_at timestamptz",
   "control": {
-    "elapsed_ms": 8.61,
+    "elapsed_ms": 7.19,
     "result": "pending",
     "blocked_by_migration": false,
     "reader_pid": null
   },
   "migration": {
-    "elapsed_ms": 277.98,
+    "elapsed_ms": 269.23,
     "result": "pending",
     "blocked_by_migration": true,
-    "reader_pid": 1139,
-    "explanation": "The order lookup (SELECT status FROM orders WHERE id = 42) waited because ALTER TABLE held an exclusive lock on orders. Rollback released the lock before the 4000 ms lock timeout.",
-    "blocker_pid": 1137,
+    "reader_pid": 1965,
+    "blocked_sql": "SELECT status FROM orders WHERE id = 42",
+    "requested": "AccessShareLock",
+    "blocker_pid": 1962,
+    "blocking_sql": "ALTER TABLE orders ADD COLUMN shipped_at timestamptz",
     "held": "AccessExclusiveLock",
-    "requested": "AccessShareLock"
+    "relation": "orders",
+    "blocker_state": "idle in transaction",
+    "explanation": "The order lookup (SELECT status FROM orders WHERE id = 42) waited because the open transaction kept its exclusive lock on orders after ALTER TABLE finished. The rehearsal deliberately waited 250 ms. Rollback released the lock before the 4000 ms lock timeout."
   }
 }

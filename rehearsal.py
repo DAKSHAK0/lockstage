@@ -11,21 +11,32 @@ import time
 from contextlib import contextmanager
 
 LOCK_TIMEOUT_MS = 4000
+HOLD_MS = 250
+PORT = "5432"
 LOOKUP = "SELECT status FROM orders WHERE id = 42"
 DDL = "ALTER TABLE orders ADD COLUMN shipped_at timestamptz"
 SEED = """
 CREATE TABLE orders (id integer PRIMARY KEY, status text NOT NULL);
 INSERT INTO orders SELECT i, 'pending' FROM generate_series(1, 1000) AS i;
 """
-# Run this in the DDL transaction. Require both sides of the same relation lock.
+# Observe from a separate session so the last statement of the idle holder is DDL.
 OBSERVE = """
-SELECT w.pid FROM pg_locks w JOIN pg_locks h
+SELECT COALESCE((
+SELECT json_build_object(
+    'reader_pid', w.pid, 'blocked_sql', reader.query, 'requested', w.mode,
+    'blocker_pid', h.pid, 'blocking_sql', rtrim(holder.query, ';'), 'held', h.mode,
+    'relation', w.relation::regclass::text, 'blocker_state', holder.state
+)
+FROM pg_locks w JOIN pg_locks h
   ON h.relation = w.relation AND h.database = w.database
+JOIN pg_stat_activity reader ON reader.pid = w.pid
+JOIN pg_stat_activity holder ON holder.pid = h.pid
 WHERE w.locktype = 'relation' AND w.relation = 'orders'::regclass
   AND NOT w.granted AND w.mode = 'AccessShareLock'
   AND h.granted AND h.mode = 'AccessExclusiveLock'
-  AND h.pid = pg_backend_pid() AND h.pid = ANY(pg_blocking_pids(w.pid))
-UNION ALL SELECT 0 ORDER BY 1 DESC LIMIT 1
+  AND holder.state = 'idle in transaction' AND reader.wait_event_type = 'Lock'
+  AND h.pid = {pid} AND h.pid = ANY(pg_blocking_pids(w.pid))
+), 'null'::json)
 """
 
 
@@ -38,7 +49,7 @@ def cluster():
         sp.run(["initdb", "-D", data, "-U", "lab", "-A", "trust",
                 "--no-locale", "-E", "UTF8"], env=env, check=True,
                stdout=sp.DEVNULL, timeout=30)
-        server = sp.Popen(["postgres", "-D", data, "-k", root, "-h", "",
+        server = sp.Popen(["postgres", "-D", data, "-k", root, "-h", "", "-p", PORT,
                            "-c", "log_min_messages=fatal",
                            "-c", f"lock_timeout={LOCK_TIMEOUT_MS}ms", "-c", "statement_timeout=6s",
                            "-c", "idle_in_transaction_session_timeout=8s"],
@@ -51,7 +62,7 @@ def cluster():
                     raise RuntimeError("temporary postgres failed to start")
                 time.sleep(.03)
             args = ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1",
-                    "-h", root, "-p", "5432", "-U", "lab", "-d", "postgres"]
+                    "-h", root, "-p", PORT, "-U", "lab", "-d", "postgres"]
             yield args, dict(env, PGCONNECT_TIMEOUT="3")
         finally:
             server.terminate()
@@ -62,31 +73,38 @@ def cluster():
                 server.wait(timeout=3)
 
 
-def exchange(proc, sql):
-    """One line of output per request to the migration session."""
-    proc.stdin.write(sql + ";\n")
+def exchange(proc, sql, *, terminator=";"):
+    """One line of output per request to the psql session."""
+    proc.stdin.write(sql + terminator + "\n")
     proc.stdin.flush()
     if not select.select([proc.stdout], [], [], 7)[0]:
-        raise TimeoutError("migration session stalled")
+        raise TimeoutError("psql session stalled")
     line = proc.stdout.readline()
     if not line:
-        raise RuntimeError("migration session closed")
+        raise RuntimeError("psql session closed")
     return line.strip()
 
 
-def measure(args, env, holder=None):
+def measure(args, env, migration_session=None):
     start = time.monotonic()
-    waiter = 0
+    evidence = None
     with sp.Popen(args + ["-c", LOOKUP], env=env,
                   stdout=sp.PIPE, stderr=sp.PIPE, text=True) as reader:
         try:
-            if holder:
-                while time.monotonic() - start < 2 and reader.poll() is None:
-                    waiter = int(exchange(holder, OBSERVE))
-                    if waiter:
-                        time.sleep(.25)  # make the confirmed wait easy to see
-                        break
-                    time.sleep(.02)
+            if migration_session is not None:
+                holder, holder_pid = migration_session
+                with sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE,
+                              text=True) as observer:
+                    try:
+                        sql = OBSERVE.format(pid=holder_pid)
+                        while time.monotonic() - start < 2 and reader.poll() is None:
+                            evidence = json.loads(exchange(observer, sql))
+                            if evidence:
+                                time.sleep(HOLD_MS / 1000)
+                                break
+                            time.sleep(.02)
+                    finally:
+                        observer.kill()
                 exchange(holder, "ROLLBACK; SELECT 1")
             output, error = reader.communicate(timeout=7)
             if reader.returncode and "due to lock timeout" in error:
@@ -101,7 +119,8 @@ def measure(args, env, holder=None):
             if reader.poll() is None:
                 reader.kill()
     return dict(elapsed_ms=round((time.monotonic() - start) * 1000, 2),
-                result=value, blocked_by_migration=bool(waiter), reader_pid=waiter or None)
+                result=value, blocked_by_migration=bool(evidence),
+                **(evidence or {"reader_pid": None}))
 
 
 def rehearse():
@@ -110,18 +129,24 @@ def rehearse():
         control = measure(args, env)
         with sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as holder:
             try:
-                pid = int(exchange(holder, f"BEGIN; {DDL}; SELECT pg_backend_pid()"))
-                migration = measure(args, env, holder)
+                pid = int(exchange(holder, "BEGIN; SELECT pg_backend_pid()"))
+                # A psql acknowledgement leaves the last server-side statement intact.
+                if exchange(holder, f"{DDL};\n\\echo ready", terminator="") != "ready":
+                    raise RuntimeError("migration did not acknowledge DDL")
+                migration = measure(args, env, (holder, pid))
             finally:
-                holder.terminate()
+                holder.kill()
         if not migration["blocked_by_migration"]:
             raise RuntimeError("could not confirm the expected lock wait")
-        migration.update(explanation=(
-            f"The order lookup ({LOOKUP}) waited because ALTER TABLE held "
-            "an exclusive lock on orders. Rollback released the lock "
+        if migration["blocked_sql"] != LOOKUP or migration["blocking_sql"] != DDL:
+            raise RuntimeError("observed SQL did not match the rehearsal")
+        migration["explanation"] = (
+            f"The order lookup ({LOOKUP}) waited because the open transaction "
+            "kept its exclusive lock on orders after ALTER TABLE finished. "
+            f"The rehearsal deliberately waited {HOLD_MS} ms. Rollback "
+            "released the lock "
             f"before the {LOCK_TIMEOUT_MS} ms lock timeout."
-        ), blocker_pid=pid, held="AccessExclusiveLock",
-                         requested="AccessShareLock")
+        )
         return dict(schema_version=1, lock_timeout_ms=LOCK_TIMEOUT_MS, query=LOOKUP, migration_sql=DDL,
                     control=control, migration=migration)
 

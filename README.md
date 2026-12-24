@@ -17,8 +17,7 @@ package is postgresql-16. From the extracted project directory, run
 
 ```sh
 export PATH="/usr/lib/postgresql/16/bin:$PATH"
-python3 rehearsal.py --disposable-only > report.json
-cat report.json
+python3 rehearsal.py --disposable-only > report.json && cat report.json
 ```
 
 Adjust the first line if your installation lives elsewhere. Use trusted,
@@ -32,15 +31,22 @@ Check the exit code before consuming the report.
 
 | Phase | Order status | Blocked by migration | Elapsed |
 | --- | --- | --- | ---: |
-| Control | pending | false | 8.61 ms |
-| Migration | pending | true | 277.98 ms |
+| Control | pending | false | 7.19 ms |
+| Migration | pending | true | 269.23 ms |
 
 The script inserts 1,000 synthetic orders. The control finishes before any
 migration exists, so its reader PID is null. In a second session, the ALTER
 runs inside BEGIN. While that transaction stays open, a new reader repeats
-the lookup. The migration session polls pg_locks for a waiting AccessShareLock
-and its own granted AccessExclusiveLock on orders. It checks pg_blocking_pids
-to confirm that it blocks that reader. The report includes both backend PIDs.
+the lookup. A separate observer checks both sides of the relation lock in
+`pg_locks` and verifies the blocker with `pg_blocking_pids`.
+
+Read `migration.blocked_sql` alongside `migration.blocking_sql` to see the
+waiting read and the statement holding it up. The observer captures both
+from `pg_stat_activity` with their PIDs, lock modes and table. The blocker
+is `idle in transaction` because the ALTER finished but its lock lasts until
+rollback. PostgreSQL shows only the last statement of an idle session.
+This rehearsal runs one DDL statement and fails if either observed query
+differs from the expected SQL.
 
 After observing the wait, the script deliberately holds the transaction for
 another 250 ms, then rolls back so the read completes. Without lock evidence
@@ -77,7 +83,8 @@ python3 -m unittest -v test_rehearsal.Smoke
 The first test checks argument rejection without a database. The smoke suite runs
 the real CLI with invalid inherited libpq settings and verifies the JSON,
 results, distinct blocker and reader, lock modes and deliberate hold.
-The failure test sets a 100 ms lock timeout in a separate process and checks
+Two regression tests reject mismatched SQL for either side of the lock.
+The timeout test sets a 100 ms lock timeout in a separate process and checks
 for exit 1, an empty stdout and a diagnostic naming the query and timeout.
 Run all tests with `python3 -m unittest -v`. The included GitHub Actions workflow
 uses Ubuntu 24.04.
