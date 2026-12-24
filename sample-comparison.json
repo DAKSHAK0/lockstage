@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "scenario": "compare_indexes",
+  "query": "SELECT status FROM orders WHERE id = 42",
+  "fixture": {
+    "postgres": "16.2",
+    "rows": 1000
+  },
+  "lock_timeout_ms": 4000,
+  "update": "UPDATE orders SET status = 'sent' WHERE id = 42 RETURNING pg_backend_pid(), status",
+  "control": {
+    "elapsed_ms": 7.3,
+    "result": "pending",
+    "blocked_by_migration": false,
+    "reader_pid": null
+  },
+  "ordinary": {
+    "migration_sql": "CREATE INDEX orders_status_idx ON orders(status)",
+    "held": "ShareLock",
+    "phase": "after build before rollback",
+    "probe_start_ms": 12.47,
+    "writer": {
+      "writer_pid": 15042,
+      "blocker_pid": 15040,
+      "requested": "RowExclusiveLock",
+      "blocked_sql": "UPDATE orders SET status = 'sent' WHERE id = 42 RETURNING pg_backend_pid(), status",
+      "blocked_by_migration": true,
+      "result": "sent",
+      "elapsed_ms": 34.51,
+      "rollback_verified": true
+    },
+    "cleanup_verified": true,
+    "reader": {
+      "result": "pending",
+      "elapsed_ms": 8.68,
+      "blocked_by_migration": false
+    }
+  },
+  "concurrent": {
+    "builder_pid": 15052,
+    "phase": "waiting for writers before build",
+    "held": "ShareUpdateExclusiveLock",
+    "waiting_for_pid": 15040,
+    "reader": {
+      "elapsed_ms": 5.44,
+      "result": "pending",
+      "blocked_by_migration": false,
+      "reader_pid": null
+    },
+    "writer": {
+      "writer_pid": 15056,
+      "result": "sent",
+      "elapsed_ms": 7.48,
+      "blocked_by_migration": false,
+      "rollback_verified": true
+    },
+    "migration_sql": "CREATE INDEX CONCURRENTLY orders_status_idx ON orders(status)",
+    "phases": [
+      {
+        "builder_pid": 15052,
+        "phase": "waiting for writers before build",
+        "held": "ShareUpdateExclusiveLock",
+        "waiting_for_pid": 15040,
+        "index_oid": 16392,
+        "index_ready": false,
+        "index_valid": false,
+        "reader": {
+          "elapsed_ms": 5.44,
+          "result": "pending",
+          "blocked_by_migration": false,
+          "reader_pid": null
+        },
+        "probe_start_ms": 83.73,
+        "writer": {
+          "writer_pid": 15056,
+          "result": "sent",
+          "elapsed_ms": 7.48,
+          "blocked_by_migration": false,
+          "rollback_verified": true
+        }
+      },
+      {
+        "builder_pid": 15052,
+        "phase": "waiting for writers before validation",
+        "held": "ShareUpdateExclusiveLock",
+        "waiting_for_pid": 15050,
+        "index_oid": 16392,
+        "index_ready": true,
+        "index_valid": false,
+        "reader": {
+          "elapsed_ms": 6.65,
+          "result": "pending",
+          "blocked_by_migration": false,
+          "reader_pid": null
+        },
+        "probe_start_ms": 130.78,
+        "writer": {
+          "writer_pid": 15064,
+          "result": "sent",
+          "elapsed_ms": 5.02,
+          "blocked_by_migration": false,
+          "rollback_verified": true
+        }
+      },
+      {
+        "builder_pid": 15052,
+        "phase": "waiting for old snapshots",
+        "held": "ShareUpdateExclusiveLock",
+        "waiting_for_pid": 15040,
+        "index_oid": 16392,
+        "index_ready": true,
+        "index_valid": false,
+        "reader": {
+          "elapsed_ms": 7.49,
+          "result": "pending",
+          "blocked_by_migration": false,
+          "reader_pid": null
+        },
+        "probe_start_ms": 161.94,
+        "writer": {
+          "writer_pid": 15072,
+          "result": "sent",
+          "elapsed_ms": 6.01,
+          "blocked_by_migration": false,
+          "rollback_verified": true
+        }
+      }
+    ],
+    "index_valid_before_drop": true,
+    "cleanup_verified": true
+  }
+}

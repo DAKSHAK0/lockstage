@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import index_report
 import rehearsal
 
 
@@ -91,6 +92,66 @@ class Guard(unittest.TestCase):
                         self.assertEqual(result.returncode, 1)
                         self.assertEqual(result.stdout, "")
                         self.assertIn(expected, result.stderr)
+
+
+class SavedComparison(unittest.TestCase):
+    script = Path(__file__).with_name("index_report.py")
+    sample = script.with_name("sample-comparison.json")
+
+    def render(self, data):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "saved.json"
+            source.write_bytes(data)
+            run = subprocess.run(
+                [sys.executable, str(self.script.resolve()), str(source)],
+                cwd=directory, env={"PATH": "/nonexistent"}, capture_output=True,
+                text=True, timeout=5)
+            self.assertEqual(source.read_bytes(), data)
+            self.assertEqual(list(Path(directory).iterdir()), [source])
+            return run
+
+    def test_standalone_round_trip(self):
+        report = json.loads(self.sample.read_bytes())
+        report["fixture"]["postgres"] = '16 <img src="bad">'
+        report["ordinary"]["migration_sql"] += " -- </pre><script>bad()</script> &"
+        run = self.render(json.dumps(report).encode())
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("<img", run.stdout)
+        self.assertNotIn("<script", run.stdout)
+        visible, embedded = run.stdout.split('<pre id="report">')
+        self.assertIn("16 &lt;img", visible)
+        self.assertIn("&lt;/pre&gt;&lt;script&gt;bad()&lt;/script&gt; &amp;", visible)
+        self.assertEqual(json.loads(unescape(embedded.split("</pre>")[0])), report)
+
+    def test_invalid_files_emit_no_page(self):
+        for data in (b'{"schema_version":', b'{"x":1,"x":2}', b'[]', b'\xff',
+                     self.script.with_name("sample.json").read_bytes(),
+                     self.sample.read_bytes().replace(b'"schema_version": 1', b'"schema_version": 2')):
+            with self.subTest(prefix=data[:40]):
+                run = self.render(data)
+                self.assertEqual(run.returncode, 1)
+                self.assertEqual(run.stdout, "")
+                self.assertTrue(run.stderr.startswith("Cannot render comparison:"))
+
+    def test_incomplete_or_contradictory_evidence(self):
+        for change in (
+            lambda r: r.update(schema_version=True),
+            lambda r: r.update(scenario="other"),
+            lambda r: r["control"].update(elapsed_ms=float("nan")),
+            lambda r: r["ordinary"]["writer"].update(blocked_by_migration=False),
+            lambda r: r["ordinary"].update(cleanup_verified=1),
+            lambda r: r["concurrent"]["phases"].pop(),
+            lambda r: r["concurrent"]["phases"].reverse(),
+            lambda r: r["concurrent"]["writer"].update(writer_pid=1),
+            lambda r: r["concurrent"]["phases"][1].pop("probe_start_ms"),
+            lambda r: r["concurrent"]["phases"][2].update(probe_start_ms=0),
+            lambda r: r["concurrent"]["phases"][2]["writer"].update(rollback_verified=False),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                report = json.loads(self.sample.read_bytes())
+                change(report)
+                with self.assertRaises(ValueError):
+                    index_report.validate_comparison(report)
 
 
 class Smoke(unittest.TestCase):
@@ -207,6 +268,7 @@ class Smoke(unittest.TestCase):
             [sys.executable, rehearsal.__file__, "--disposable-only", "--compare-indexes"],
             timeout=60, text=True, capture_output=True, check=True)
         report = json.loads(run.stdout)
+        index_report.validate_comparison(report)
         self.assertEqual(report["scenario"], "compare_indexes")
         ordinary, concurrent = report["ordinary"], report["concurrent"]
         self.assertEqual(ordinary["held"], "ShareLock")

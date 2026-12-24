@@ -178,6 +178,30 @@ are observation times, not phase durations.
 `--json-errors`. A failed rehearsal leaves stdout empty. Check the exit
 status before using a redirected file.
 
+### Render saved JSON without PostgreSQL
+
+Try the bundled synthetic comparison with Python alone. This command reads
+one local file, starts no database and never executes the SQL in the report.
+
+```sh
+python3 index_report.py sample-comparison.json > comparison.html
+```
+
+To capture your own disposable run and render the same observations later,
+keep the JSON and HTML in separate files. Only the first command needs PostgreSQL.
+
+```sh
+python3 rehearsal.py --disposable-only --compare-indexes > report.json &&
+python3 index_report.py report.json > comparison.html
+```
+
+Open the HTML only after exit 0. The renderer requires a complete version 1
+`compare_indexes` report with fixture details, ordered probe starts, all three
+concurrent waits, matching summary, rollback and cleanup evidence. Older
+incomplete reports and other scenarios (including `sample.json`) are rejected.
+Invalid input returns 1 with a diagnostic on stderr and no HTML on stdout.
+Validation checks internal consistency and cannot authenticate the source.
+
 ## Read while an update waits
 
 ```sh

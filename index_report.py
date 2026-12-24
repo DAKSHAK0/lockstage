@@ -1,6 +1,10 @@
 """Standalone, script-free HTML for one verified index comparison."""
+import argparse
 from html import escape
 import json
+import math
+from pathlib import Path
+import sys
 
 
 STYLE = """
@@ -95,6 +99,131 @@ the original <code>pending</code> status, no leftover index and no retained clie
 They cannot establish production safety or predict latency.</p>
 <details><summary>Index and probe SQL</summary><pre>{statements}</pre></details>
 <details><summary>Full observation data (JSON)</summary>
-<pre id="report">{escape(json.dumps(report, indent=2))}</pre></details>
+<pre id="report">{escape(json.dumps(report, indent=2, allow_nan=False))}</pre></details>
 <footer><span>Reproduce locally</span><code>python3 rehearsal.py --disposable-only --compare-indexes --html</code></footer>
 </main></body></html>"""
+
+
+def unique_fields(pairs):
+    obj = {}
+    for name, value in pairs:
+        if name in obj:
+            raise ValueError("duplicate JSON field")
+        obj[name] = value
+    return obj
+
+
+def validate_comparison(report):
+    """Check the version 1 observations that support the HTML conclusions."""
+    def field(obj, key, rule):
+        if not isinstance(obj, dict) or key not in obj:
+            raise ValueError(f"missing field: {key}")
+        value = obj[key]
+        if callable(rule):
+            valid = rule(value)
+        else:
+            valid = type(value) is type(rule) and value == rule
+        if not valid:
+            raise ValueError(f"invalid or inconsistent field: {key}")
+        return value
+
+    def text(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    def positive(value):
+        return type(value) is int and value > 0
+
+    def timing(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    def probe(obj, *, writer=False, blocked=False):
+        field(obj, "elapsed_ms", timing)
+        field(obj, "result", "sent" if writer else "pending")
+        field(obj, "blocked_by_migration", blocked)
+        if writer:
+            field(obj, "writer_pid", positive)
+            field(obj, "rollback_verified", True)
+
+    def mapping(value):
+        return isinstance(value, dict)
+
+    field(report, "schema_version", 1)
+    field(report, "scenario", "compare_indexes")
+    if "error" in report:
+        raise ValueError("cannot render a failure as a comparison")
+    field(report, "query", text)
+    update = field(report, "update", text)
+    field(report, "lock_timeout_ms", positive)
+    fixture = field(report, "fixture", mapping)
+    field(fixture, "postgres", text)
+    field(fixture, "rows", positive)
+    control = field(report, "control", mapping)
+    probe(control)
+    field(control, "reader_pid", None)
+    ordinary = field(report, "ordinary", mapping)
+    concurrent = field(report, "concurrent", mapping)
+    for case in (ordinary, concurrent):
+        field(case, "migration_sql", text)
+        field(case, "cleanup_verified", True)
+    field(ordinary, "held", "ShareLock")
+    field(ordinary, "phase", "after build before rollback")
+    previous = field(ordinary, "probe_start_ms", timing)
+    probe(field(ordinary, "reader", mapping))
+    writer = field(ordinary, "writer", mapping)
+    probe(writer, writer=True, blocked=True)
+    field(writer, "requested", "RowExclusiveLock")
+    field(writer, "blocked_sql", update)
+    if field(writer, "blocker_pid", positive) == writer["writer_pid"]:
+        raise ValueError("writer cannot block itself")
+
+    field(concurrent, "index_valid_before_drop", True)
+    names = ("waiting for writers before build", "waiting for writers before validation",
+             "waiting for old snapshots")
+    phases = field(concurrent, "phases", lambda v: isinstance(v, list) and len(v) == len(names))
+    builder = field(concurrent, "builder_pid", positive)
+    oid = field(phases[0], "index_oid", positive)
+    for i, phase in enumerate(phases):
+        field(phase, "phase", names[i])
+        field(phase, "held", "ShareUpdateExclusiveLock")
+        field(phase, "builder_pid", builder)
+        field(phase, "index_oid", oid)
+        field(phase, "index_ready", i != 0)
+        field(phase, "index_valid", False)
+        start = field(phase, "probe_start_ms", timing)
+        if start < previous:
+            raise ValueError("probe start times are out of order")
+        previous = start
+        reader = field(phase, "reader", mapping)
+        probe(reader)
+        field(reader, "reader_pid", None)
+        writer = field(phase, "writer", mapping)
+        probe(writer, writer=True)
+        gate = field(phase, "waiting_for_pid", positive)
+        if len({builder, gate, writer["writer_pid"]}) != 3:
+            raise ValueError("conflicting concurrent backend IDs")
+
+    # Python equality alone conflates JSON booleans and integers.
+    for key in ("phase", "held", "waiting_for_pid", "reader", "writer"):
+        expected = json.dumps(phases[0][key], sort_keys=True)
+        field(concurrent, key, lambda v: json.dumps(v, sort_keys=True) == expected)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Render saved Lockstage comparison JSON to HTML.")
+    parser.add_argument("report", type=Path, help="local --compare-indexes JSON file")
+    args = parser.parse_args()
+    try:
+        if not args.report.is_file():
+            raise ValueError("expected a local JSON file")
+        report = json.loads(args.report.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+        validate_comparison(report)
+        page = render_html(report).encode("utf-8")
+    except (OSError, ValueError, OverflowError, RecursionError) as exc:
+        print(f"Cannot render comparison: {exc}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(page)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
