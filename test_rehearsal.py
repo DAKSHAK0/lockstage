@@ -25,6 +25,7 @@ class Guard(unittest.TestCase):
                       ["--disposable-only", "--compare-timeouts", "--compare-indexes"],
                       ["--disposable-only", "--compare-timeouts", "--timeline", "add-column"],
                       ["--disposable-only", "--compare-timeouts", "--with-writer"],
+                      ["--disposable-only", "--compare-timeouts", "--html", "--json-errors"],
                       ["--disposable-only", "--html"],
                       ["--disposable-only", "--compare-indexes", "--html", "--json-errors"],
                       ["--timeline", "add-column"], ["--check-tools", "--timeline", "create-index"],
@@ -133,6 +134,33 @@ class SavedComparison(unittest.TestCase):
         self.assertIn("&lt;/pre&gt;&lt;script&gt;bad()&lt;/script&gt; &amp;", visible)
         self.assertEqual(json.loads(unescape(embedded.split("</pre>")[0])), report)
 
+    def test_saved_timeouts(self):
+        report = json.loads(self.script.with_name("sample-timeouts.json").read_bytes())
+        report["migration_sql"] += " -- </pre><script>bad()</script>"
+        run = self.render(json.dumps(report).encode())
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("<script", run.stdout)
+        self.assertIn("&lt;/pre&gt;&lt;script&gt;", run.stdout)
+        self.assertIn("--compare-timeouts --html", run.stdout)
+        self.assertEqual(run.stdout.rstrip(), index_report.render_html(report))
+        for change in (
+            lambda r: r.pop("fail_fast"),
+            lambda r: r["wait_for_release"].pop("cleanup_verified"),
+            lambda r: r["fail_fast"].update(cleanup_verified=False),
+            lambda r: r["fail_fast"]["migration"].update(sqlstate="57014"),
+            lambda r: r["wait_for_release"]["migration"].update(outcome="lock_timeout"),
+            lambda r: r["fail_fast"]["reader"].update(elapsed_ms=-1),
+            lambda r: r["wait_for_release"]["writer"].update(blocked_by_migration=False),
+            lambda r: r["fail_fast"].update(probes_finished_before_release=False),
+        ):
+            with self.subTest(line=change.__code__.co_firstlineno):
+                damaged = json.loads(json.dumps(report))
+                change(damaged)
+                run = self.render(json.dumps(damaged).encode())
+                self.assertEqual(run.returncode, 1)
+                self.assertEqual(run.stdout, "")
+                self.assertIn("Cannot render comparison", run.stderr)
+
     def test_invalid_files_emit_no_page(self):
         for data in (b'{"schema_version":', b'{"x":1,"x":2}', b'[]', b'\xff',
                      self.script.with_name("sample.json").read_bytes(),
@@ -165,6 +193,27 @@ class SavedComparison(unittest.TestCase):
 
 
 class Smoke(unittest.TestCase):
+    def test_timeout_html_matches_live_observations(self):
+        page = subprocess.run(
+            [sys.executable, rehearsal.__file__, "--disposable-only", "--compare-timeouts", "--html"],
+            timeout=60, capture_output=True, text=True, check=True).stdout
+        self.assertNotRegex(page.lower(), r"<script|(?:src|href)=|@import|url\(")
+        payload = page.split('<pre id="report">')[1].split("</pre>")[0]
+        report = json.loads(unescape(payload))
+        self.assertEqual(report["scenario"], "compare_timeouts")
+        table = page.split("<tbody>")[1].split("</tbody>")[0]
+        self.assertIn("Completed, then rolled back", table)
+        self.assertIn("55P03", table)
+        self.assertEqual(table.count("Verified"), 2)
+        for key, label in (("wait_for_release", "Wait for release"), ("fail_fast", "Fail fast")):
+            trial = report[key]
+            self.assertTrue(trial["cleanup_verified"])
+            for role in ("reader", "writer"):
+                row = table.split(f"{role.title()} elapsed</th>")[1].split("</tr>")[0]
+                cell = row.split(f'data-label="{label}">')[1].split("</td>")[0]
+                self.assertIn(f"{trial[role]['elapsed_ms']:,.2f} ms", cell)
+                self.assertIn(trial[role]["result"], cell)
+
     def test_compare_timeouts(self):
         run = subprocess.run(
             [sys.executable, rehearsal.__file__, "--disposable-only", "--compare-timeouts"],

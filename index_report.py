@@ -1,4 +1,4 @@
-"""Standalone, script-free HTML for one verified index comparison."""
+"""Standalone, script-free HTML for a verified comparison."""
 import argparse
 from html import escape
 import json
@@ -63,22 +63,53 @@ def phase_row(label, phase):
 </tr>"""
 
 
-def render_html(report):
+def timeout_body(report):
+    trials = (report["wait_for_release"], report["fail_fast"])
+    labels = ("Wait for release", "Fail fast")
+
+    def row(title, values):
+        cells = "".join(f'<td data-label="{label}">{value}</td>'
+                        for label, value in zip(labels, values, strict=True))
+        return f'<tr><th scope="row">{title}</th>{cells}</tr>'
+
+    def measured(probe):
+        return (f'<strong>{probe["elapsed_ms"]:,.2f} ms</strong>'
+                f'<small>Blocked &middot; returned {escape(probe["result"])}</small>')
+
+    headers = "".join(f'<th scope="col">{label}</th>' for label in labels)
+    rows = [
+        row("Migration lock timeout", [f'{t["migration"]["lock_timeout_ms"]:,} ms' for t in trials]),
+        row("Migration outcome", ["Completed, then rolled back",
+                                  'Lock timeout <code>55P03</code>']),
+        row("Reader elapsed", [measured(t["reader"]) for t in trials]),
+        row("Writer elapsed", [measured(t["writer"]) for t in trials]),
+        row("Both queries finished", ["After blocker release", "Before blocker release"]),
+        row("Cleanup", ["<strong>Verified</strong>" for t in trials]),
+    ]
+    return f"""<h1>How long did a queued ALTER delay traffic?</h1>
+<p>Application lock timeout {report['application_lock_timeout_ms']:,} ms &middot;
+Blocker release target {report['release_target_ms']:,} ms after the first observed migration wait</p>
+<table aria-label="Migration timeout comparison">
+<thead><tr><th scope="col">Observation</th>{headers}</tr></thead>
+<tbody>{''.join(rows)}</tbody></table>
+<small>Both queries waited behind the queued ALTER. Elapsed times include execution and
+client round trips, so they do not isolate time spent waiting for a lock.</small>
+<section><article><h2>What changed?</h2>
+<p>With the shorter timeout, PostgreSQL canceled the migration. The lookup and update
+finished while the original read still held its lock.</p></article>
+<article><h2>Cleanup evidence</h2>
+<p>After each trial a fresh lookup returned <code>pending</code>. The added column
+was absent and no client locks remained.</p></article></section>
+<p>This synthetic example cannot predict production latency or prescribe a safe timeout.</p>"""
+
+
+def index_body(report):
     ordinary, concurrent = report["ordinary"], report["concurrent"]
     fixture = report["fixture"]
     # The concurrent summary mirrors the first phase. Count only the phase list.
     rows = [phase_row("Ordinary", ordinary)]
     rows.extend(phase_row("Concurrent", phase) for phase in concurrent["phases"])
-    sql = [ordinary["migration_sql"], concurrent["migration_sql"], report["query"], report["update"]]
-    statements = "\n\n".join(escape(statement) for statement in sql)
-    return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<title>Lockstage | Index lock comparison</title><style>{STYLE}</style></head>
-<body><main>
-<header><b>LOCKSTAGE</b><span>DISPOSABLE POSTGRESQL {escape(fixture['postgres'])}</span></header>
-<h1>Index creation and lock waits</h1>
+    return f"""<h1>Index creation and lock waits</h1>
 <p>{fixture['rows']:,} synthetic orders &middot; Order 42 &middot; {report['lock_timeout_ms']:,} ms lock timeout
 &middot; Baseline read {report['control']['elapsed_ms']:.2f} ms</p>
 <table aria-label="Index lock observations">
@@ -96,11 +127,35 @@ Both probes finished in each wait. The waits bracket the validation scan without
 <p>All updates returned <code>sent</code> and rolled back. Cleanup checks confirmed
 the original <code>pending</code> status, no leftover index and no retained client locks.</p>
 <p>These observations cover one fixture and the listed phases only.
-They cannot establish production safety or predict latency.</p>
-<details><summary>Index and probe SQL</summary><pre>{statements}</pre></details>
+They cannot establish production safety or predict latency.</p>"""
+
+
+def render_html(report):
+    validate_comparison(report)
+    if report["scenario"] == "compare_timeouts":
+        title, flag = "Migration timeout comparison", "--compare-timeouts"
+        version = ""
+        sql = [report["migration_sql"]]
+        body = timeout_body(report)
+    else:
+        title, flag = "Index lock comparison", "--compare-indexes"
+        version = " " + escape(report["fixture"]["postgres"])
+        sql = [report["ordinary"]["migration_sql"], report["concurrent"]["migration_sql"]]
+        body = index_body(report)
+    sql.extend([report["query"], report["update"]])
+    statements = "\n\n".join(escape(statement) for statement in sql)
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Lockstage | {title}</title><style>{STYLE}</style></head>
+<body><main>
+<header><b>LOCKSTAGE</b><span>DISPOSABLE POSTGRESQL{version}</span></header>
+{body}
+<details><summary>Migration and probe SQL</summary><pre>{statements}</pre></details>
 <details><summary>Full observation data (JSON)</summary>
 <pre id="report">{escape(json.dumps(report, indent=2, allow_nan=False))}</pre></details>
-<footer><span>Reproduce locally</span><code>python3 rehearsal.py --disposable-only --compare-indexes --html</code></footer>
+<footer><span>Reproduce locally</span><code>python3 rehearsal.py --disposable-only {flag} --html</code></footer>
 </main></body></html>"""
 
 
@@ -148,11 +203,38 @@ def validate_comparison(report):
         return isinstance(value, dict)
 
     field(report, "schema_version", 1)
-    field(report, "scenario", "compare_indexes")
+    scenario = field(report, "scenario", lambda v: v in ("compare_indexes", "compare_timeouts"))
     if "error" in report:
         raise ValueError("cannot render a failure as a comparison")
     field(report, "query", text)
     update = field(report, "update", text)
+    if scenario == "compare_timeouts":
+        field(report, "migration_sql", text)
+        field(report, "application_lock_timeout_ms", positive)
+        target = field(report, "release_target_ms", positive)
+        for key, short in (("wait_for_release", False), ("fail_fast", True)):
+            trial = field(report, key, mapping)
+            field(trial, "cleanup_verified", True)
+            field(trial, "probes_finished_before_release", short)
+            ddl = field(trial, "migration", mapping)
+            field(ddl, "outcome", "lock_timeout" if short else "completed_then_rolled_back")
+            field(ddl, "sqlstate", "55P03" if short else None)
+            field(ddl, "requested", "AccessExclusiveLock")
+            field(ddl, "held", "AccessShareLock")
+            timeout = field(ddl, "lock_timeout_ms", positive)
+            if not (timeout < target if short else timeout > target):
+                raise ValueError(f"inconsistent lock timeout for {key}")
+            pids = {field(ddl, "pid", positive), field(ddl, "blocker_pid", positive)}
+            for role, result in (("reader", "pending"), ("writer", "sent")):
+                client = field(trial, role, mapping)
+                field(client, "elapsed_ms", timing)
+                field(client, "blocked_by_migration", True)
+                field(client, "result", result)
+                pids.add(field(client, "pid", positive))
+            if len(pids) != 4:
+                raise ValueError(f"conflicting backend IDs in {key}")
+        return
+
     field(report, "lock_timeout_ms", positive)
     fixture = field(report, "fixture", mapping)
     field(fixture, "postgres", text)
@@ -210,13 +292,12 @@ def validate_comparison(report):
 
 def main():
     parser = argparse.ArgumentParser(description="Render saved Lockstage comparison JSON to HTML.")
-    parser.add_argument("report", type=Path, help="local --compare-indexes JSON file")
+    parser.add_argument("report", type=Path, help="local --compare-indexes or --compare-timeouts JSON file")
     args = parser.parse_args()
     try:
         if not args.report.is_file():
             raise ValueError("expected a local JSON file")
         report = json.loads(args.report.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
-        validate_comparison(report)
         page = render_html(report).encode("utf-8")
     except (OSError, ValueError, OverflowError, RecursionError) as exc:
         print(f"Cannot render comparison: {exc}", file=sys.stderr)

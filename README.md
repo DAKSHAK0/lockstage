@@ -74,6 +74,27 @@ and cleanup left the original order, no added column and no client locks.
 A missing queue observation fails the run. This fixture cannot predict
 application latency or prescribe a production timeout.
 
+### Compare the timeout trials side by side
+
+Render the bundled PostgreSQL 16.2 run with Python alone, then open
+`comparison.html` locally after exit 0.
+
+```sh
+python3 index_report.py sample-timeouts.json > comparison.html
+```
+
+For fresh measurements, run the disposable demo with HTML output.
+
+```sh
+python3 rehearsal.py --disposable-only --compare-timeouts --html > comparison.html
+```
+
+The two columns show migration outcomes, measured reader and writer
+elapsed times, whether both queries finished before blocker release,
+and cleanup verification. Expand the SQL and JSON to inspect the evidence.
+To reuse an existing `--compare-timeouts` JSON file, substitute its path
+for `sample-timeouts.json` in the first command.
+
 ## Before and after a longer transaction
 
 Lockstage shows which synthetic reads and writes wait on a PostgreSQL
@@ -208,7 +229,7 @@ of the comparison after the baseline read. The ordinary writer starts
 first. In each concurrent phase the reader starts first. These offsets
 are observation times, not phase durations.
 
-`--html` requires `--compare-indexes` and cannot be combined with
+`--html` requires `--compare-indexes` or `--compare-timeouts` and cannot be combined with
 `--json-errors`. A failed rehearsal leaves stdout empty. Check the exit
 status before using a redirected file.
 
@@ -229,10 +250,13 @@ python3 rehearsal.py --disposable-only --compare-indexes > report.json &&
 python3 index_report.py report.json > comparison.html
 ```
 
-Open the HTML only after exit 0. The renderer requires a complete version 1
-`compare_indexes` report with fixture details, ordered probe starts, all three
-concurrent waits, matching summary, rollback and cleanup evidence. Older
-incomplete reports and other scenarios (including `sample.json`) are rejected.
+Open the HTML only after exit 0. The renderer accepts complete version 1
+reports for two scenarios. Index comparisons require fixture details,
+ordered probe starts, all three concurrent waits, a matching summary,
+rollback and cleanup evidence. Timeout comparisons require both trials,
+consistent migration outcomes, blocked reader and writer observations,
+and verified cleanup. Incomplete reports and other scenarios (including
+`sample.json`) are rejected.
 Invalid input returns 1 with a diagnostic on stderr and no HTML on stdout.
 Validation checks internal consistency and cannot authenticate the source.
 

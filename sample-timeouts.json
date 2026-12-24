@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "scenario": "compare_timeouts",
+  "migration_sql": "ALTER TABLE orders ADD COLUMN shipped_at timestamptz",
+  "query": "SELECT status FROM orders WHERE id = 42",
+  "update": "UPDATE orders SET status = 'sent' WHERE id = 42 RETURNING pg_backend_pid(), status",
+  "application_lock_timeout_ms": 4000,
+  "release_target_ms": 1500,
+  "wait_for_release": {
+    "migration": {
+      "pid": 17719,
+      "blocker_pid": 17714,
+      "requested": "AccessExclusiveLock",
+      "held": "AccessShareLock",
+      "lock_timeout_ms": 4000,
+      "outcome": "completed_then_rolled_back",
+      "sqlstate": null
+    },
+    "reader": {
+      "pid": 17715,
+      "blocked_by_migration": true,
+      "elapsed_ms": 1505.75,
+      "result": "pending"
+    },
+    "writer": {
+      "pid": 17717,
+      "blocked_by_migration": true,
+      "elapsed_ms": 1504.96,
+      "result": "sent"
+    },
+    "probes_finished_before_release": false,
+    "cleanup_verified": true
+  },
+  "fail_fast": {
+    "migration": {
+      "pid": 17727,
+      "blocker_pid": 17714,
+      "requested": "AccessExclusiveLock",
+      "held": "AccessShareLock",
+      "lock_timeout_ms": 800,
+      "outcome": "lock_timeout",
+      "sqlstate": "55P03"
+    },
+    "reader": {
+      "pid": 17723,
+      "blocked_by_migration": true,
+      "elapsed_ms": 793.59,
+      "result": "pending"
+    },
+    "writer": {
+      "pid": 17725,
+      "blocked_by_migration": true,
+      "elapsed_ms": 793.33,
+      "result": "sent"
+    },
+    "probes_finished_before_release": true,
+    "cleanup_verified": true
+  }
+}

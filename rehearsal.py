@@ -742,10 +742,10 @@ def main():
                         help="trace a fixed migration against one reader and one writer")
     parser.add_argument("--hold-ms", type=int, help="extra timeline hold in ms (0-1000, default 250)")
     parser.add_argument("--html", action="store_true",
-                        help="write a standalone index comparison to stdout instead of JSON")
+                        help="write a standalone comparison to stdout instead of JSON")
     options = parser.parse_args()
-    if options.html and (not options.compare_indexes or options.json_errors):
-        parser.error("--html requires --compare-indexes and cannot use --json-errors")
+    if options.html and (not (options.compare_indexes or options.compare_timeouts) or options.json_errors):
+        parser.error("--html requires --compare-indexes or --compare-timeouts and cannot use --json-errors")
     if options.compare_timeouts and (options.check_tools or options.timeline or options.compare_indexes
                                      or options.with_writer or options.with_follow_up):
         parser.error("--compare-timeouts requires --disposable-only and runs its own scenario")
