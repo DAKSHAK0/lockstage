@@ -86,6 +86,28 @@ def exchange(proc, sql, *, terminator=";"):
     return line.strip()
 
 
+def verify_timeout_cleanup(args, env):
+    """Check before closing the holder, so disconnect cannot mask a missed rollback."""
+    locks = """
+        SELECT 'lock', l.pid, l.locktype, l.mode
+        FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+        WHERE a.backend_type = 'client backend' AND a.datname = current_database()
+          AND l.pid <> pg_backend_pid() AND l.granted
+        ORDER BY (l.locktype = 'relation') DESC, l.pid LIMIT 1
+    """
+    try:
+        probe = sp.run(args + ["-c", locks, "-c", LOOKUP], env=env,
+                       capture_output=True, text=True, timeout=3)
+    except sp.TimeoutExpired as exc:
+        raise RuntimeError("cleanup probe exceeded 3 s, check migration rollback") from exc
+    # Each -c runs in its own transaction. Only the lookup should return a row.
+    rows = probe.stdout.splitlines()
+    if rows and rows[0].startswith("lock|"):
+        raise RuntimeError(f"check rollback for retained lock (PID|type|mode) {rows[0][5:]}")
+    if probe.returncode or rows != ["pending"]:
+        raise RuntimeError("fresh lookup failed after rollback, check the orders table")
+
+
 def measure(args, env, migration_session=None):
     start = time.monotonic()
     evidence = None
@@ -109,10 +131,19 @@ def measure(args, env, migration_session=None):
                 exchange(holder, "ROLLBACK; SELECT 1")
             output, error = reader.communicate(timeout=7)
             if reader.returncode and "due to lock timeout" in error:
-                raise TimeoutError(
+                message = (
                     f"{LOOKUP} was canceled because it could not acquire "
                     f"its table lock within {LOCK_TIMEOUT_MS} ms."
                 )
+                if migration_session is not None:
+                    try:
+                        verify_timeout_cleanup(args, env)
+                    except (RuntimeError, OSError) as exc:
+                        raise RuntimeError(f"{message} Cleanup failed: {exc}") from exc
+                    message += (
+                        " Rollback verified. No client locks remain. Fresh lookup returned pending."
+                    )
+                raise TimeoutError(message)
             value = output.strip()
             if reader.returncode or value != "pending":
                 raise RuntimeError("order lookup failed")

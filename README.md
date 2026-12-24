@@ -100,7 +100,11 @@ results, distinct blocker and reader, lock modes and deliberate hold.
 The follow-up test checks uncertain attribution. Two regression tests reject
 mismatched SQL for either side of the lock.
 The timeout test sets a 100 ms lock timeout in a separate process and checks
-for exit 1, an empty stdout and a diagnostic naming the query and timeout.
+for exit 1 and empty stdout. Before closing the migration session, a fresh
+connection has three seconds to check for locks held by other clients and
+repeat the lookup in the same database. The diagnostic on stderr confirms
+recovery or reports a cleanup failure. A negative control holds an
+`AccessShareLock` to verify that a successful read alone cannot pass the check.
 Run all tests with `python3 -m unittest -v`. The included GitHub Actions workflow
 uses Ubuntu 24.04.
 

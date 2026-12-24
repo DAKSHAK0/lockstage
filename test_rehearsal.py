@@ -93,3 +93,19 @@ class Smoke(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn(rehearsal.LOOKUP, result.stderr)
         self.assertIn("within 100 ms", result.stderr)
+        self.assertIn("No client locks remain. Fresh lookup returned pending.", result.stderr)
+
+    def test_cleanup_rejects_a_lock_compatible_with_reads(self):
+        with rehearsal.cluster() as (args, env):
+            subprocess.run(args + ["-c", rehearsal.SEED], env=env, check=True, timeout=10)
+            with subprocess.Popen(args, env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True) as holder:
+                try:
+                    pid = int(rehearsal.exchange(holder,
+                        "BEGIN; LOCK orders IN ACCESS SHARE MODE; SELECT pg_backend_pid()"))
+                    with self.assertRaisesRegex(RuntimeError, rf"retained lock .* {pid}\|relation\|AccessShareLock"):
+                        rehearsal.verify_timeout_cleanup(args, env)
+                    rehearsal.exchange(holder, "ROLLBACK; SELECT 1")
+                    rehearsal.verify_timeout_cleanup(args, env)
+                finally:
+                    holder.kill()
