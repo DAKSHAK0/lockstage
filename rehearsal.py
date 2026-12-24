@@ -219,7 +219,9 @@ def read_during_write_wait(args, env, holder):
         ), 'null'::json)
     """
     cmd = args + ["-c", "BEGIN", "-c", WRITE, "-c", "ROLLBACK"]
-    with sp.Popen(cmd, env=env, stdout=sp.PIPE, text=True) as writer:
+    wait = None
+    client_timeout = False
+    with sp.Popen(cmd, env=env, stdout=sp.PIPE, stderr=sp.PIPE, text=True) as writer:
         try:
             deadline = time.monotonic() + 2
             while writer.poll() is None and (remaining := deadline - time.monotonic()) > 0:
@@ -227,19 +229,44 @@ def read_during_write_wait(args, env, holder):
                 if wait:
                     break
                 time.sleep(.02)
-            else:
-                raise RuntimeError("could not confirm the index blocked the writer")
-            result = measure(args, env)
-            if json.loads(exchange(holder, wait_sql, timeout=2)) != wait:
-                raise RuntimeError("writer wait changed before the read completed")
+            if wait:
+                result = measure(args, env)
+                same_wait = json.loads(exchange(holder, wait_sql, timeout=2)) == wait
+            # A disappearing wait may mean PostgreSQL canceled the UPDATE.
+            # Collect the writer diagnostic before deciding why the wait ended.
             release_index(holder)
-            output, _ = writer.communicate(timeout=3)
-            if writer.returncode or output.strip() != f"{wait['writer_pid']}|sent":
-                raise RuntimeError("waiting writer did not update order 42 after index rollback")
+            try:
+                output, error = writer.communicate(timeout=3)
+            except sp.TimeoutExpired:
+                client_timeout = True
+                writer.kill()
+                output, error = writer.communicate(timeout=2)
         finally:
             if writer.poll() is None:
                 writer.kill()
-    verify_cleanup(args, env)
+
+    failure = None
+    if client_timeout:
+        failure = "Writer client did not finish within 3 s after index rollback."
+    elif writer.returncode and "due to lock timeout" in error:
+        failure = f"PostgreSQL canceled {WRITE} after a {LOCK_TIMEOUT_MS} ms lock timeout."
+    try:
+        verify_cleanup(args, env)
+    except (OSError, RuntimeError) as exc:
+        if failure:
+            raise RuntimeError(f"{failure} Cleanup failed: {exc}") from exc
+        raise
+    if failure:
+        raise TimeoutError(
+            f"{failure} Index rollback verified. No client locks remain. "
+            "Fresh lookup returned pending."
+        )
+    if not wait:
+        raise RuntimeError("could not confirm the index blocked the writer")
+    if not same_wait:
+        raise RuntimeError("writer wait changed before the read completed")
+    if writer.returncode or output.strip() != f"{wait['writer_pid']}|sent":
+        raise RuntimeError("waiting writer did not update order 42 after index rollback")
     wait.pop("wait_start")
     result["writer"] = dict(wait, blocked_sql=WRITE, blocked_by_migration=True,
                             result="sent", rollback_verified=True)

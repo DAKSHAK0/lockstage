@@ -95,6 +95,12 @@ rolls back too. The lab checks that the index is gone, no other client
 holds a lock, and a fresh lookup returns `pending`. This contrast covers
 one update after a regular build, not `CREATE INDEX CONCURRENTLY`.
 
+If PostgreSQL cancels the update on lock timeout, the lab rolls back the
+index transaction and checks for retained locks and a fresh `pending`
+lookup. It exits 1 with a diagnostic on stderr and no JSON report, even
+when recovery succeeds. The timeout test waits for the writer process to
+exit under a one-second database lock timeout before releasing the index.
+
 ## When the last statement is misleading
 
 ```sh

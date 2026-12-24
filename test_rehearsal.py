@@ -138,6 +138,37 @@ class Smoke(unittest.TestCase):
         self.assertEqual(writer["result"], "sent")
         self.assertTrue(writer["rollback_verified"])
 
+    def test_writer_timeout_recovers_before_cluster_teardown(self):
+        # Keep the index lock until the real writer exits, without a sleep race.
+        launch, measure = subprocess.Popen, rehearsal.measure
+        writers = []
+
+        def capture_writer(cmd, *args, **kwargs):
+            proc = launch(cmd, *args, **kwargs)
+            if rehearsal.WRITE in cmd:
+                writers.append(proc)
+            return proc
+
+        def read_then_wait(*args, **kwargs):
+            result = measure(*args, **kwargs)
+            if writers:
+                self.assertNotEqual(writers[0].wait(timeout=3), 0)
+            return result
+
+        with (patch.object(rehearsal, "LOCK_TIMEOUT_MS", 1000),
+              patch.object(subprocess, "Popen", capture_writer),
+              patch.object(rehearsal, "measure", read_then_wait),
+              patch.object(rehearsal, "release_index", wraps=rehearsal.release_index) as release,
+              patch.object(rehearsal, "verify_cleanup", wraps=rehearsal.verify_cleanup) as check):
+            with self.assertRaises(TimeoutError) as failure:
+                rehearsal.rehearse(with_writer=True)
+            release.assert_called_once()
+            check.assert_called_once()
+        self.assertEqual(len(writers), 1)
+        self.assertIn(rehearsal.WRITE, str(failure.exception))
+        self.assertIn("1000 ms lock timeout", str(failure.exception))
+        self.assertIn("Fresh lookup returned pending", str(failure.exception))
+
     def test_compatible_read_cannot_pass_as_blocked_writer(self):
         with patch.object(rehearsal, "WRITE", "SELECT pg_backend_pid(), 'sent'"):
             with self.assertRaisesRegex(RuntimeError, "could not confirm the index blocked"):
