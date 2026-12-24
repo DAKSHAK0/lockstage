@@ -14,6 +14,7 @@ LOCK_TIMEOUT_MS = 4000
 HOLD_MS = 250
 PORT = "5432"
 LOOKUP = "SELECT status FROM orders WHERE id = 42"
+INDEX_DDL = "CREATE INDEX orders_status_idx ON orders(status)"
 DDL = "ALTER TABLE orders ADD COLUMN shipped_at timestamptz"
 FOLLOW_UP = "SET LOCAL work_mem = '4MB'"
 SEED = """
@@ -155,6 +156,33 @@ def measure(args, env, migration_session=None):
                 **(evidence or {"reader_pid": None}))
 
 
+def index_control(args, env, holder):
+    """Bracket the read with lock checks in the same uncommitted transaction."""
+    held = """
+        SELECT EXISTS (
+            SELECT FROM pg_locks WHERE pid = pg_backend_pid()
+            AND relation = 'orders'::regclass AND granted AND mode = 'ShareLock'
+        )
+    """
+    if exchange(holder, f"BEGIN; {INDEX_DDL}; {held}") != "t":
+        raise RuntimeError("CREATE INDEX did not hold ShareLock on orders")
+    result = measure(args, env)
+    if exchange(holder, held) != "t":
+        raise RuntimeError("index lock disappeared before lookup completion")
+    clean = """
+        ROLLBACK;
+        SELECT to_regclass('orders_status_idx') IS NULL AND NOT EXISTS (
+            SELECT FROM pg_locks WHERE pid = pg_backend_pid()
+            AND relation = 'orders'::regclass AND granted
+        )
+    """
+    if exchange(holder, clean) != "t":
+        raise RuntimeError("index control left an index or table lock after rollback")
+    result.update(migration_sql=INDEX_DDL, held="ShareLock", relation="orders",
+                  completed_before_rollback=True, rollback_verified=True)
+    return result
+
+
 def rehearse(*, with_follow_up=False):
     statements = (DDL, FOLLOW_UP) if with_follow_up else (DDL,)
     with cluster() as (args, env):
@@ -162,6 +190,7 @@ def rehearse(*, with_follow_up=False):
         control = measure(args, env)
         with sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as holder:
             try:
+                index = index_control(args, env, holder)
                 pid = int(exchange(holder, "BEGIN; SELECT pg_backend_pid()"))
                 # A psql acknowledgement leaves the last server-side statement intact.
                 for statement in statements:
@@ -194,7 +223,7 @@ def rehearse(*, with_follow_up=False):
         )
         return dict(schema_version=1, lock_timeout_ms=LOCK_TIMEOUT_MS, query=LOOKUP,
                     migration_sql="; ".join(statements),
-                    control=control, migration=migration)
+                    control=control, index_control=index, migration=migration)
 
 
 def main():

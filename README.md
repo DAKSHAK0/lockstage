@@ -1,10 +1,11 @@
 # Lockstage — Postgres Lock Rehearsal
 
 Which read stalls when a migration holds a table lock? Run the same lookup
-before and during an uncommitted schema change in a fresh local cluster.
+before any migration and under two different table locks in a fresh local cluster.
 
 ```sql
 SELECT status FROM orders WHERE id = 42;
+CREATE INDEX orders_status_idx ON orders(status);
 ALTER TABLE orders ADD COLUMN shipped_at timestamptz;
 ```
 
@@ -31,11 +32,18 @@ Check the exit code before consuming the report.
 
 | Phase | Order status | Blocked by migration | Elapsed |
 | --- | --- | --- | ---: |
-| Control | pending | false | 7.19 ms |
-| Migration | pending | true | 269.23 ms |
+| Baseline | pending | false | 5.71 ms |
+| CREATE INDEX | pending | false | 5.42 ms |
+| ALTER TABLE | pending | true | 260.73 ms |
 
-The script inserts 1,000 synthetic orders. The control finishes before any
-migration exists, so its reader PID is null. In a second session, the ALTER
+The script inserts 1,000 synthetic orders and runs a baseline lookup.
+For `index_control`, it builds an index and leaves the transaction open.
+It verifies a granted `ShareLock` on orders both before and after the same
+lookup finishes in a separate session. Rollback must remove the index and
+release the table lock. This checks one read after the build completes.
+A normal index build can still block writes.
+
+In a separate transaction, the ALTER
 runs inside BEGIN. While that transaction stays open, a new reader repeats
 the lookup. A separate observer checks both sides of the relation lock in
 `pg_locks` and verifies the blocker with `pg_blocking_pids`.
@@ -45,7 +53,7 @@ waiting read and the statement holding it up. The observer captures both
 from `pg_stat_activity` with their PIDs, lock modes and table. The blocker
 is `idle in transaction` because the ALTER finished but its lock lasts until
 rollback. PostgreSQL shows only the last statement of an idle session.
-The default rehearsal runs one DDL statement and fails if either observed query
+The default ALTER transaction runs one DDL statement and fails if either observed query
 differs from the expected SQL.
 
 After observing the wait, the script deliberately holds the transaction for
@@ -84,7 +92,7 @@ are bounded separately. Normal completion and Python exception handling
 stop the server and remove its temporary directory. Forced termination
 can leave temporary files or a server behind.
 
-This single-reader example covers one fixed DDL statement. It does not model
+This single-reader example covers two fixed DDL statements. It does not model
 write traffic, rewrites, lock queues or application retry behavior.
 
 ## Tests

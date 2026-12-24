@@ -31,6 +31,14 @@ class Smoke(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertEqual(report["query"], rehearsal.LOOKUP)
         control, migration = report["control"], report["migration"]
+        index = report["index_control"]
+        self.assertEqual(index["migration_sql"], "CREATE INDEX orders_status_idx ON orders(status)")
+        self.assertEqual(index["held"], "ShareLock")
+        self.assertEqual(index["relation"], "orders")
+        self.assertEqual(index["result"], "pending")
+        self.assertIs(index["blocked_by_migration"], False)
+        self.assertIs(index["completed_before_rollback"], True)
+        self.assertIs(index["rollback_verified"], True)
         self.assertEqual(control["result"], "pending")
         self.assertEqual(migration["result"], "pending")
         self.assertIs(control["blocked_by_migration"], False)
@@ -49,6 +57,11 @@ class Smoke(unittest.TestCase):
         self.assertIn("deliberately waited 250 ms", migration["explanation"])
         self.assertIn(report["query"], migration["explanation"])
         self.assertIn(str(report["lock_timeout_ms"]), migration["explanation"])
+
+    def test_unlocked_lookup_cannot_pass_as_index_control(self):
+        with patch.object(rehearsal, "INDEX_DDL", rehearsal.FOLLOW_UP):
+            with self.assertRaisesRegex(RuntimeError, "did not hold ShareLock"):
+                rehearsal.rehearse()
 
     def test_follow_up_keeps_blocker_but_refuses_statement_attribution(self):
         result = subprocess.run(
