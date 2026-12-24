@@ -424,9 +424,9 @@ def concurrent_index(args, env, holder, origin):
 
 
 @contextmanager
-def timeline_client(args, env, commands):
+def timeline_client(args, env, commands, *, stderr=None):
     cmd = args + [item for sql in commands for item in ("-c", sql)]
-    with sp.Popen(cmd, env=env, stdout=sp.PIPE, text=True) as client:
+    with sp.Popen(cmd, env=env, stdout=sp.PIPE, stderr=stderr, text=True) as client:
         try:
             yield client
         finally:
@@ -462,6 +462,118 @@ def timeline_wait(holder, requested, held, client, deadline):
             return observed
         time.sleep(.01)
     raise RuntimeError(f"could not confirm {requested} waiting on {held}")
+
+
+QUEUE_RELEASE_MS = 1500
+
+
+def queued_probes(holder, migration, deadline):
+    # A queued exclusive request can block later compatible requests.
+    sql = f"""
+        SELECT COALESCE((
+            SELECT json_build_object('reader', r.pid, 'writer', w.pid)
+            FROM pg_locks m JOIN pg_locks r USING (relation) JOIN pg_locks w USING (relation)
+            WHERE m.relation = 'orders'::regclass AND m.pid = {migration}
+              AND m.mode = 'AccessExclusiveLock' AND NOT m.granted
+              AND pg_backend_pid() = ANY(pg_blocking_pids(m.pid))
+              AND r.mode = 'AccessShareLock' AND NOT r.granted
+              AND w.mode = 'RowExclusiveLock' AND NOT w.granted
+              AND m.pid = ANY(pg_blocking_pids(r.pid))
+              AND m.pid = ANY(pg_blocking_pids(w.pid))
+        ), 'null'::json)
+    """
+    while (remaining := deadline - time.monotonic()) > 0:
+        probes = json.loads(exchange(holder, sql, timeout=remaining))
+        if probes:
+            return probes
+        time.sleep(.01)
+    raise RuntimeError("could not confirm both probes behind the queued ALTER")
+
+
+def is_lock_timeout(error):
+    expected = "ERROR: 55P03: canceling statement due to lock timeout".split()
+    return any(line.split() == expected for line in error.splitlines())
+
+
+def queue_trial(args, env, holder, *, short):
+    timeout = 800 if short else LOCK_TIMEOUT_MS
+    # Server timestamps bracket each application statement independently of
+    # when Python collects the two clients' results.
+    stamp = "SELECT extract(epoch FROM clock_timestamp())"
+
+    def connect(stack):
+        client = stack.enter_context(sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE,
+                                              text=True))
+        stack.callback(client.kill)
+        return client, int(exchange(client, "SELECT pg_backend_pid()"))
+
+    def dispatch(client, sql):
+        client.stdin.write(f"BEGIN;\n{stamp};\n{sql};\n{stamp};\nROLLBACK;\n\\q\n")
+        client.stdin.flush()
+
+    def finish(client, pid, result):
+        output, _ = client.communicate(timeout=3)
+        lines = output.splitlines()
+        if client.returncode or len(lines) != 3 or lines[1] != result:
+            raise RuntimeError("queued application probe failed or returned unexpected data")
+        elapsed = round((float(lines[2]) - float(lines[0])) * 1000, 2)
+        return dict(pid=pid, blocked_by_migration=True, elapsed_ms=elapsed,
+                    result=result.split("|")[-1])
+
+    with ExitStack() as clients:
+        reader, reader_pid = connect(clients)
+        writer, writer_pid = connect(clients)
+        released = False
+        try:
+            if exchange(holder, "BEGIN; " + LOOKUP) != "pending":
+                raise RuntimeError("unexpected initial order status")
+            ddl = clients.enter_context(timeline_client(
+                args + ["-v", "VERBOSITY=verbose"], env,
+                ["BEGIN", f"SET LOCAL lock_timeout = '{timeout}ms'", DDL,
+                 "SELECT pg_backend_pid()", "ROLLBACK"], stderr=sp.PIPE))
+            wait = timeline_wait(holder, "AccessExclusiveLock", "AccessShareLock",
+                                 ddl, time.monotonic() + 2)
+            release_at = time.monotonic() + QUEUE_RELEASE_MS / 1000
+            dispatch(reader, LOOKUP)
+            dispatch(writer, WRITE)
+            pids = queued_probes(holder, wait["pid"], release_at)
+            if pids != dict(reader=reader_pid, writer=writer_pid):
+                raise RuntimeError("unexpected clients behind queued ALTER")
+            if not short:
+                time.sleep(max(0, release_at - time.monotonic()))
+                if queued_probes(holder, wait["pid"], time.monotonic() + .5) != pids:
+                    raise RuntimeError("queued clients changed before blocker release")
+                exchange(holder, "ROLLBACK; SELECT 1")
+                released = True
+
+            output, error = ddl.communicate(timeout=3)
+            if short:
+                if not ddl.returncode or not is_lock_timeout(error):
+                    raise RuntimeError("expected a PostgreSQL lock timeout on the queued ALTER")
+            elif ddl.returncode or output.strip() != str(wait["pid"]):
+                raise RuntimeError("queued ALTER did not complete after blocker release")
+            read = finish(reader, pids["reader"], "pending")
+            write = finish(writer, pids["writer"], f"{pids['writer']}|sent")
+            if short:
+                time.sleep(max(0, release_at - time.monotonic()))
+                if exchange(holder, """SELECT EXISTS (SELECT FROM pg_locks
+                        WHERE pid = pg_backend_pid() AND relation = 'orders'::regclass
+                          AND mode = 'AccessShareLock' AND granted)""") != "t":
+                    raise RuntimeError("original read lock disappeared during timeout trial")
+        finally:
+            if not released:
+                exchange(holder, "ROLLBACK; SELECT 1")
+
+    verify_cleanup(args, env)
+    if exchange(holder, """SELECT count(*) FROM pg_attribute
+            WHERE attrelid = 'orders'::regclass AND attname = 'shipped_at'""") != "0":
+        raise RuntimeError("migration column survived rollback")
+    wait.pop("since")
+    return dict(migration=dict(wait, lock_timeout_ms=timeout,
+                               outcome="lock_timeout" if short else "completed_then_rolled_back",
+                               sqlstate="55P03" if short else None),
+                reader=read, writer=write, probes_finished_before_release=short,
+                cleanup_verified=True)
 
 
 def run_timeline(args, env, holder, scenario, hold_ms):
@@ -539,14 +651,20 @@ def run_timeline(args, env, holder, scenario, hold_ms):
 
 
 def rehearse(*, with_follow_up=False, with_writer=False, compare_indexes=False,
-             timeline=None, hold_ms=HOLD_MS):
+             timeline=None, hold_ms=HOLD_MS, compare_timeouts=False):
     statements = (DDL, FOLLOW_UP) if with_follow_up else (DDL,)
     with cluster() as (args, env):
         sp.run(args + ["-c", SEED], env=env, check=True, timeout=10)
-        if not timeline:
+        if not timeline and not compare_timeouts:
             control = measure(args, env)
         with sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as holder:
             try:
+                if compare_timeouts:
+                    return dict(schema_version=1, scenario="compare_timeouts", migration_sql=DDL,
+                                query=LOOKUP, update=WRITE, application_lock_timeout_ms=LOCK_TIMEOUT_MS,
+                                release_target_ms=QUEUE_RELEASE_MS,
+                                wait_for_release=queue_trial(args, env, holder, short=False),
+                                fail_fast=queue_trial(args, env, holder, short=True))
                 if timeline:
                     return run_timeline(args, env, holder, timeline, hold_ms)
                 origin = time.monotonic() if compare_indexes else None
@@ -616,6 +734,8 @@ def main():
                         help="read order 42 while an UPDATE waits on the index lock")
     parser.add_argument("--json-errors", action="store_true",
                         help="also emit a JSON error on stdout for exit 1")
+    parser.add_argument("--compare-timeouts", action="store_true",
+                        help="compare a queued ALTER waiting for release with a short lock timeout")
     parser.add_argument("--compare-indexes", action="store_true",
                         help="compare reads and writes with ordinary and concurrent index creation")
     parser.add_argument("--timeline", choices=["add-column", "create-index"],
@@ -626,6 +746,9 @@ def main():
     options = parser.parse_args()
     if options.html and (not options.compare_indexes or options.json_errors):
         parser.error("--html requires --compare-indexes and cannot use --json-errors")
+    if options.compare_timeouts and (options.check_tools or options.timeline or options.compare_indexes
+                                     or options.with_writer or options.with_follow_up):
+        parser.error("--compare-timeouts requires --disposable-only and runs its own scenario")
     if options.timeline and (options.check_tools or options.with_writer or options.with_follow_up
                              or options.compare_indexes):
         parser.error("--timeline requires --disposable-only and runs its own scenario")
@@ -642,6 +765,7 @@ def main():
             print(json.dumps(check_tools(), indent=2))
             return 0
         report = rehearse(with_follow_up=options.with_follow_up, with_writer=options.with_writer,
+                          compare_timeouts=options.compare_timeouts,
                           compare_indexes=options.compare_indexes, timeline=options.timeline,
                           hold_ms=HOLD_MS if options.hold_ms is None else options.hold_ms)
         print(render_html(report) if options.html else json.dumps(report, indent=2))

@@ -14,8 +14,18 @@ import rehearsal
 
 
 class Guard(unittest.TestCase):
+    def test_migration_timeout_requires_lock_diagnostic(self):
+        for error in ("ERROR:  57014: canceling statement due to statement timeout",
+                      "ERROR:  55P03: could not obtain lock on relation", "connection lost"):
+            self.assertFalse(rehearsal.is_lock_timeout(error))
+
+
     def test_reject_before_launch(self):
-        for flags in (["--disposable-only", "--html"],
+        for flags in (["--compare-timeouts"], ["--check-tools", "--compare-timeouts"],
+                      ["--disposable-only", "--compare-timeouts", "--compare-indexes"],
+                      ["--disposable-only", "--compare-timeouts", "--timeline", "add-column"],
+                      ["--disposable-only", "--compare-timeouts", "--with-writer"],
+                      ["--disposable-only", "--html"],
                       ["--disposable-only", "--compare-indexes", "--html", "--json-errors"],
                       ["--timeline", "add-column"], ["--check-tools", "--timeline", "create-index"],
                       ["--disposable-only", "--timeline", "DROP TABLE orders"],
@@ -155,6 +165,33 @@ class SavedComparison(unittest.TestCase):
 
 
 class Smoke(unittest.TestCase):
+    def test_compare_timeouts(self):
+        run = subprocess.run(
+            [sys.executable, rehearsal.__file__, "--disposable-only", "--compare-timeouts"],
+            timeout=60, capture_output=True, text=True, check=True)
+        report = json.loads(run.stdout)
+        self.assertEqual(report["scenario"], "compare_timeouts")
+        self.assertEqual(report["application_lock_timeout_ms"], 4000)
+        for name, timeout, outcome, code in (
+                ("wait_for_release", 4000, "completed_then_rolled_back", None),
+                ("fail_fast", 800, "lock_timeout", "55P03")):
+            trial = report[name]
+            ddl = trial["migration"]
+            self.assertEqual(ddl["outcome"], outcome)
+            self.assertEqual(ddl["sqlstate"], code)
+            self.assertEqual(ddl["lock_timeout_ms"], timeout)
+            self.assertEqual(ddl["held"], "AccessShareLock")
+            self.assertEqual(ddl["requested"], "AccessExclusiveLock")
+            self.assertIs(trial["probes_finished_before_release"], name == "fail_fast")
+            self.assertTrue(trial["cleanup_verified"])
+            self.assertEqual(len({ddl["pid"], ddl["blocker_pid"], trial["reader"]["pid"],
+                                  trial["writer"]["pid"]}), 4)
+            for role, result in (("reader", "pending"), ("writer", "sent")):
+                self.assertTrue(trial[role]["blocked_by_migration"])
+                self.assertEqual(trial[role]["result"], result)
+                self.assertGreater(trial[role]["elapsed_ms"], 0)
+
+
     def test_live_cli(self):
         env = dict(os.environ, PGSERVICE="invalid-service", PGHOST="/invalid",
                    PGDATABASE="missing", PGOPTIONS="-c invalid=1")

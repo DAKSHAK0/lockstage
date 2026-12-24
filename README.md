@@ -40,6 +40,40 @@ A successful run exits 0 and emits a single JSON object by default.
 Invalid flags exit 2. A failed rehearsal exits 1 with a diagnostic on stderr.
 Check the exit code before consuming the report.
 
+## One-minute demo — when a waiting migration blocks traffic
+
+A migration can stall later reads and writes **before it acquires its lock**.
+With the quickstart tools on PATH, run both cases in one disposable cluster.
+
+```sh
+python3 rehearsal.py --disposable-only --compare-timeouts
+```
+
+One open read holds an `AccessShareLock` on orders. The same `ALTER TABLE`
+queues for an `AccessExclusiveLock` in each trial. Lockstage checks
+`pg_locks` and `pg_blocking_pids()` to confirm that the queued ALTER blocks
+both a new lookup and an update. The original read would allow both on its own.
+
+Example from PostgreSQL 16.2 with a 1,500 ms release target measured from
+the first observed ALTER wait. Only the ALTER's lock timeout changes.
+
+| Trial | ALTER lock timeout | Migration outcome | Lookup | Update | Cleanup |
+| --- | ---: | --- | ---: | ---: | --- |
+| `wait_for_release` | 4,000 ms | Completed after release, rolled back | 1,502.61 ms | 1,502.36 ms | Verified |
+| `fail_fast` | 800 ms | Canceled with SQLSTATE `55P03` | 791.88 ms | 791.34 ms | Verified |
+
+In the second trial both probes finished while the original lock was
+still held. The shorter wait cost a failed migration. Both application
+clients kept their own 4,000 ms lock timeout. Their `elapsed_ms` values
+use server timestamps around each statement and include execution and
+client round trips. Actual times vary.
+
+Exit 0 requires both expected outcomes, including the intentional timeout.
+Each trial checks the lookup returned `pending`, the update returned `sent`,
+and cleanup left the original order, no added column and no client locks.
+A missing queue observation fails the run. This fixture cannot predict
+application latency or prescribe a production timeout.
+
 ## Before and after a longer transaction
 
 Lockstage shows which synthetic reads and writes wait on a PostgreSQL
@@ -272,15 +306,15 @@ and disables TCP listening. Clients use that directory's Unix socket, a
 fresh environment and no psql startup files. Local trust authentication
 assumes no untrusted process shares your OS account.
 
-Lock and statement timeouts are 4 and 6 seconds. Idle transactions expire
+Default lock and statement timeouts are 4 and 6 seconds. Idle transactions expire
 after 8 seconds. The observation loop has a 2-second polling window and
 individual session responses have a 7-second deadline. Startup and shutdown
 are bounded separately. Normal completion and Python exception handling
 stop the server and remove its temporary directory. Forced termination
 can leave temporary files or a server behind.
 
-These examples use fixed DDL on one table. It does not model
-sustained write traffic, rewrites, lock queues or application retry behavior.
+These examples use fixed DDL on one table. They do not model sustained
+write traffic, rewrites, arbitrary lock queues or application retry behavior.
 
 ## Tests
 
