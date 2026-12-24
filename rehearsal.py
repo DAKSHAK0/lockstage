@@ -15,6 +15,7 @@ HOLD_MS = 250
 PORT = "5432"
 LOOKUP = "SELECT status FROM orders WHERE id = 42"
 DDL = "ALTER TABLE orders ADD COLUMN shipped_at timestamptz"
+FOLLOW_UP = "SET LOCAL work_mem = '4MB'"
 SEED = """
 CREATE TABLE orders (id integer PRIMARY KEY, status text NOT NULL);
 INSERT INTO orders SELECT i, 'pending' FROM generate_series(1, 1000) AS i;
@@ -24,7 +25,7 @@ OBSERVE = """
 SELECT COALESCE((
 SELECT json_build_object(
     'reader_pid', w.pid, 'blocked_sql', reader.query, 'requested', w.mode,
-    'blocker_pid', h.pid, 'blocking_sql', rtrim(holder.query, ';'), 'held', h.mode,
+    'blocker_pid', h.pid, 'last_sql', rtrim(holder.query, ';'), 'held', h.mode,
     'relation', w.relation::regclass::text, 'blocker_state', holder.state
 )
 FROM pg_locks w JOIN pg_locks h
@@ -123,7 +124,8 @@ def measure(args, env, migration_session=None):
                 **(evidence or {"reader_pid": None}))
 
 
-def rehearse():
+def rehearse(*, with_follow_up=False):
+    statements = (DDL, FOLLOW_UP) if with_follow_up else (DDL,)
     with cluster() as (args, env):
         sp.run(args + ["-c", SEED], env=env, check=True, timeout=10)
         control = measure(args, env)
@@ -131,23 +133,36 @@ def rehearse():
             try:
                 pid = int(exchange(holder, "BEGIN; SELECT pg_backend_pid()"))
                 # A psql acknowledgement leaves the last server-side statement intact.
-                if exchange(holder, f"{DDL};\n\\echo ready", terminator="") != "ready":
-                    raise RuntimeError("migration did not acknowledge DDL")
+                for statement in statements:
+                    if exchange(holder, f"{statement};\n\\echo ready", terminator="") != "ready":
+                        raise RuntimeError("migration did not acknowledge statement")
                 migration = measure(args, env, (holder, pid))
             finally:
                 holder.kill()
         if not migration["blocked_by_migration"]:
             raise RuntimeError("could not confirm the expected lock wait")
-        if migration["blocked_sql"] != LOOKUP or migration["blocking_sql"] != DDL:
+        if migration["blocked_sql"] != LOOKUP or migration["last_sql"] != statements[-1]:
             raise RuntimeError("observed SQL did not match the rehearsal")
+        if with_follow_up:
+            # pg_stat_activity has no statement history for the open transaction.
+            migration.update(blocking_sql=None, attribution="uncertain")
+            reason = (
+                f"The order lookup ({LOOKUP}) waited for the migration transaction. "
+                "PostgreSQL identified the blocking session, but its last statement "
+                "alone cannot establish which statement acquired the lock."
+            )
+        else:
+            migration["blocking_sql"] = migration.pop("last_sql")
+            reason = (
+                f"The order lookup ({LOOKUP}) waited because the open transaction "
+                "kept its exclusive lock on orders after ALTER TABLE finished."
+            )
         migration["explanation"] = (
-            f"The order lookup ({LOOKUP}) waited because the open transaction "
-            "kept its exclusive lock on orders after ALTER TABLE finished. "
-            f"The rehearsal deliberately waited {HOLD_MS} ms. Rollback "
-            "released the lock "
-            f"before the {LOCK_TIMEOUT_MS} ms lock timeout."
+            f"{reason} The rehearsal deliberately waited {HOLD_MS} ms. "
+            f"Rollback released the lock before the {LOCK_TIMEOUT_MS} ms lock timeout."
         )
-        return dict(schema_version=1, lock_timeout_ms=LOCK_TIMEOUT_MS, query=LOOKUP, migration_sql=DDL,
+        return dict(schema_version=1, lock_timeout_ms=LOCK_TIMEOUT_MS, query=LOOKUP,
+                    migration_sql="; ".join(statements),
                     control=control, migration=migration)
 
 
@@ -155,9 +170,11 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--disposable-only", action="store_true", required=True,
                         help="create and remove a private synthetic cluster")
-    parser.parse_args()
+    parser.add_argument("--with-follow-up", action="store_true",
+                        help="run a fixed SET LOCAL after ALTER to show attribution limits")
+    options = parser.parse_args()
     try:
-        print(json.dumps(rehearse(), indent=2))
+        print(json.dumps(rehearse(with_follow_up=options.with_follow_up), indent=2))
     except (OSError, RuntimeError, sp.SubprocessError, ValueError) as exc:
         print(f"Rehearsal failed: {exc}", file=sys.stderr)
         return 1

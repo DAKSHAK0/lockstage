@@ -11,7 +11,7 @@ import rehearsal
 
 class Guard(unittest.TestCase):
     def test_reject_before_launch(self):
-        for flags in ([], ["--disp"], ["--disposable-only", "--dsn", "forbidden"]):
+        for flags in ([], ["--disp"], ["--with-follow-up"], ["--disposable-only", "--dsn", "forbidden"]):
             with self.subTest(flags=flags), patch.object(sys, "argv", ["cli", *flags]), \
                     patch("sys.stderr"), patch.object(rehearsal, "rehearse") as run:
                 with self.assertRaises(SystemExit) as error:
@@ -49,6 +49,24 @@ class Smoke(unittest.TestCase):
         self.assertIn("deliberately waited 250 ms", migration["explanation"])
         self.assertIn(report["query"], migration["explanation"])
         self.assertIn(str(report["lock_timeout_ms"]), migration["explanation"])
+
+    def test_follow_up_keeps_blocker_but_refuses_statement_attribution(self):
+        result = subprocess.run(
+            [sys.executable, str(Path(rehearsal.__file__)), "--disposable-only",
+             "--with-follow-up"], text=True, capture_output=True, timeout=60, check=True)
+        report = json.loads(result.stdout)
+        wait = report["migration"]
+        self.assertFalse(report["control"]["blocked_by_migration"])
+        self.assertEqual(report["migration_sql"], rehearsal.DDL + "; " + rehearsal.FOLLOW_UP)
+        self.assertTrue(wait["blocked_by_migration"])
+        self.assertEqual(wait["blocked_sql"], rehearsal.LOOKUP)
+        self.assertGreater(wait["blocker_pid"], 0)
+        self.assertNotEqual(wait["blocker_pid"], wait["reader_pid"])
+        self.assertEqual(wait["held"], "AccessExclusiveLock")
+        self.assertEqual(wait["last_sql"], rehearsal.FOLLOW_UP)
+        self.assertIsNone(wait["blocking_sql"])
+        self.assertEqual(wait["attribution"], "uncertain")
+        self.assertIn("cannot establish", wait["explanation"])
 
     def test_dont_attribute_a_later_statement_to_the_lock(self):
         # The same PID still blocks the reader after a second, unrelated statement.

@@ -45,7 +45,7 @@ waiting read and the statement holding it up. The observer captures both
 from `pg_stat_activity` with their PIDs, lock modes and table. The blocker
 is `idle in transaction` because the ALTER finished but its lock lasts until
 rollback. PostgreSQL shows only the last statement of an idle session.
-This rehearsal runs one DDL statement and fails if either observed query
+The default rehearsal runs one DDL statement and fails if either observed query
 differs from the expected SQL.
 
 After observing the wait, the script deliberately holds the transaction for
@@ -54,9 +54,23 @@ the run fails. Elapsed time includes client startup, connection and coordination
 PIDs and durations vary. This demonstrates a lock conflict, not an estimate
 of migration duration or production latency.
 
+## When the last statement is misleading
+
+```sh
+python3 rehearsal.py --disposable-only --with-follow-up
+```
+
+This fixed negative control runs `SET LOCAL work_mem = '4MB'` after the ALTER
+in the same transaction. The read still waits on the table lock. The report
+keeps the verified `blocker_pid` and shows the SET command in `last_sql`.
+That snapshot cannot prove which statement acquired the lock, so
+`migration.attribution` is `"uncertain"` and `migration.blocking_sql` is
+`null`. The run succeeds only if it observes the expected wait and SQL.
+Use `blocked_by_migration` to detect blocking in either scenario.
+
 ## Isolation and limits
 
-The only input is the required disposable-only flag. There is no connection
+Both scenarios require `--disposable-only`. There is no connection
 string, file import or custom SQL option. Each run initializes an empty
 cluster in a private directory under /tmp, uses its default postgres database
 and disables TCP listening. Clients use that directory's Unix socket, a
@@ -83,7 +97,8 @@ python3 -m unittest -v test_rehearsal.Smoke
 The first test checks argument rejection without a database. The smoke suite runs
 the real CLI with invalid inherited libpq settings and verifies the JSON,
 results, distinct blocker and reader, lock modes and deliberate hold.
-Two regression tests reject mismatched SQL for either side of the lock.
+The follow-up test checks uncertain attribution. Two regression tests reject
+mismatched SQL for either side of the lock.
 The timeout test sets a 100 ms lock timeout in a separate process and checks
 for exit 1, an empty stdout and a diagnostic naming the query and timeout.
 Run all tests with `python3 -m unittest -v`. The included GitHub Actions workflow
