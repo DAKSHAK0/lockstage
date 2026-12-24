@@ -316,56 +316,90 @@ def index_control(args, env, holder, *, with_writer):
     return result
 
 
-def concurrent_index(args, env, holder):
-    # Keep a pre-existing writer lock without changing order 42. A concurrent
-    # build must wait for this transaction, but another UPDATE can still run.
-    gate = int(exchange(holder, "BEGIN; LOCK orders IN ROW EXCLUSIVE MODE; SELECT pg_backend_pid()"))
+def probe_index_phase(args, env, build, gate, phase, ready):
     progress = f"""
         SELECT json_build_object('builder_pid', p.pid, 'phase', p.phase,
-                                 'held', l.mode, 'waiting_for_pid', p.current_locker_pid)
+                                 'held', l.mode, 'waiting_for_pid', p.current_locker_pid,
+                                 'index_oid', p.index_relid::int8, 'index_ready', i.indisready,
+                                 'index_valid', i.indisvalid)
         FROM pg_stat_progress_create_index p JOIN pg_locks l
           ON p.pid = l.pid AND p.relid = l.relation AND p.datid = l.database
+        JOIN pg_index i ON i.indexrelid = p.index_relid AND i.indrelid = p.relid
         WHERE p.relid = 'orders'::regclass AND p.command = 'CREATE INDEX CONCURRENTLY'
-          AND p.phase = 'waiting for writers before build'
+          AND p.phase = '{phase}'
           AND p.current_locker_pid = {gate} AND {gate} = ANY(pg_blocking_pids(p.pid))
           AND l.mode = 'ShareUpdateExclusiveLock' AND l.granted
     """
 
     def observe():
-        # Each probe gets a fresh statistics snapshot outside the gate transaction.
+        # A new connection avoids stale progress snapshots in the blocking transaction.
         row = sp.check_output(args + ["-c", progress], env=env, text=True, timeout=2)
         return json.loads(row) if row.strip() else None
 
-    # CONCURRENTLY requires its own top-level statement, outside BEGIN.
-    with sp.Popen(args + ["-c", CONCURRENT_DDL], env=env, stdout=sp.DEVNULL) as build:
+    deadline = time.monotonic() + 2
+    while build.poll() is None and time.monotonic() < deadline:
+        evidence = observe()
+        if evidence:
+            break
+        time.sleep(.02)
+    else:
+        raise RuntimeError(f"could not verify concurrent build phase: {phase}")
+    if evidence["index_ready"] != ready or evidence["index_valid"]:
+        raise RuntimeError(f"unexpected index state during {phase}")
+
+    reader = measure(args, env)
+    start = time.monotonic()
+    output = sp.check_output(args + ["-c", "BEGIN", "-c", WRITE, "-c", "ROLLBACK",
+                                     "-c", LOOKUP], env=env, text=True, timeout=2)
+    elapsed = round((time.monotonic() - start) * 1000, 2)
+    update, restored = output.splitlines()
+    pid, status = update.split("|")
+    if status != "sent" or restored != "pending" or observe() != evidence:
+        raise RuntimeError(f"could not verify read, update and rollback during {phase}")
+    return dict(evidence, reader=reader,
+                writer=dict(writer_pid=int(pid), result=status, elapsed_ms=elapsed,
+                            blocked_by_migration=False, rollback_verified=True))
+
+
+def concurrent_index(args, env, holder):
+    writer_lock = "BEGIN; LOCK orders IN ROW EXCLUSIVE MODE; SELECT pg_backend_pid()"
+    snapshot = ("BEGIN ISOLATION LEVEL REPEATABLE READ; "
+                "SELECT pg_backend_pid() FROM orders WHERE id = 1")
+    release = "ROLLBACK; SELECT 1"
+    first = int(exchange(holder, writer_lock))
+    holder_active = True
+    # CONCURRENTLY runs outside BEGIN. Each new blocker starts only once
+    # the preceding wait is confirmed, before the previous blocker releases.
+    with (sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as second,
+          sp.Popen(args + ["-c", CONCURRENT_DDL], env=env, stdout=sp.DEVNULL) as build):
         try:
-            deadline = time.monotonic() + 2
-            while build.poll() is None and time.monotonic() < deadline:
-                evidence = observe()
-                if evidence:
-                    break
-                time.sleep(.02)
-            else:
-                raise RuntimeError("could not verify concurrent build waiting for the prior writer")
-            reader = measure(args, env)
-            start = time.monotonic()
-            output = sp.check_output(args + ["-c", "BEGIN", "-c", WRITE, "-c", "ROLLBACK"],
-                                     env=env, text=True, timeout=2)
-            elapsed = round((time.monotonic() - start) * 1000, 2)
-            pid, status = output.strip().split("|")
-            if status != "sent" or observe() != evidence:
-                raise RuntimeError("probes did not finish in the same concurrent build wait")
+            before_build = probe_index_phase(
+                args, env, build, first, "waiting for writers before build", False)
+            next_writer = int(exchange(second, writer_lock))
+            exchange(holder, release)
+            holder_active = False
+            before_validation = probe_index_phase(
+                args, env, build, next_writer, "waiting for writers before validation", True)
+            old_snapshot = int(exchange(holder, snapshot))
+            holder_active = True
+            exchange(second, release)
+            after_validation = probe_index_phase(
+                args, env, build, old_snapshot, "waiting for old snapshots", True)
+            phases = [before_build, before_validation, after_validation]
+            if len({(p["builder_pid"], p["index_oid"]) for p in phases}) != 1:
+                raise RuntimeError("concurrent index identity changed between phases")
         finally:
-            # Even a failed observation must release the earlier transaction
-            # before waiting for the builder. The private cluster is disposable.
+            # Closing the second client also releases its lock on early failure.
+            second.kill()
             try:
-                exchange(holder, "ROLLBACK; SELECT 1")
+                if holder_active:
+                    exchange(holder, release)
                 build.wait(timeout=7)
             finally:
                 if build.poll() is None:
                     build.kill()
         if build.returncode:
-            raise RuntimeError("concurrent index build failed after releasing the prior writer")
+            raise RuntimeError("concurrent index build failed after releasing the blockers")
 
     valid = exchange(holder, """
         SELECT EXISTS (SELECT FROM pg_index WHERE indexrelid = 'orders_status_idx'::regclass
@@ -376,9 +410,10 @@ def concurrent_index(args, env, holder):
     if exchange(holder, "DROP INDEX orders_status_idx; SELECT to_regclass('orders_status_idx') IS NULL") != "t":
         raise RuntimeError("concurrent index cleanup failed")
     verify_cleanup(args, env)
-    return dict(evidence, migration_sql=CONCURRENT_DDL, reader=reader,
-                writer=dict(writer_pid=int(pid), result=status, elapsed_ms=elapsed,
-                            blocked_by_migration=False, rollback_verified=True),
+    # Keep the original summary fields scoped to the pre-build observation.
+    summary = {key: before_build[key] for key in
+               ("builder_pid", "phase", "held", "waiting_for_pid", "reader", "writer")}
+    return dict(summary, migration_sql=CONCURRENT_DDL, phases=phases,
                 index_valid_before_drop=True, cleanup_verified=True)
 
 

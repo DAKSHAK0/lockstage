@@ -182,6 +182,25 @@ class Smoke(unittest.TestCase):
         self.assertEqual(concurrent["phase"], "waiting for writers before build")
         self.assertNotEqual(concurrent["builder_pid"], concurrent["waiting_for_pid"])
         self.assertFalse(concurrent["writer"]["blocked_by_migration"])
+        phases = concurrent["phases"]
+        self.assertEqual([p["phase"] for p in phases], [
+            "waiting for writers before build",
+            "waiting for writers before validation",
+            "waiting for old snapshots",
+        ])
+        self.assertEqual([p["index_ready"] for p in phases], [False, True, True])
+        self.assertEqual(len({p["index_oid"] for p in phases}), 1)
+        self.assertNotEqual(phases[0]["waiting_for_pid"], phases[1]["waiting_for_pid"])
+        self.assertNotEqual(phases[1]["waiting_for_pid"], phases[2]["waiting_for_pid"])
+        for phase in phases:
+            self.assertEqual(phase["builder_pid"], concurrent["builder_pid"])
+            self.assertEqual(phase["held"], "ShareUpdateExclusiveLock")
+            self.assertFalse(phase["index_valid"])
+            self.assertEqual(phase["reader"]["result"], "pending")
+            self.assertFalse(phase["reader"]["blocked_by_migration"])
+            self.assertEqual(phase["writer"]["result"], "sent")
+            self.assertFalse(phase["writer"]["blocked_by_migration"])
+            self.assertTrue(phase["writer"]["rollback_verified"])
         self.assertTrue(concurrent["index_valid_before_drop"])
         for case in (ordinary, concurrent):
             self.assertTrue(case["cleanup_verified"])
@@ -191,6 +210,25 @@ class Smoke(unittest.TestCase):
             self.assertTrue(case["writer"]["rollback_verified"])
             for client in ("reader", "writer"):
                 self.assertGreaterEqual(case[client]["elapsed_ms"], 0)
+
+    def test_missing_validation_wait_rejects_partial_comparison(self):
+        # Only the first transaction blocks the builder. A plain reader in
+        # the second session cannot hold it at the pre-validation writer wait.
+        exchange = rehearsal.exchange
+        first_holder = None
+
+        def omit_second_writer(proc, sql, **kwargs):
+            nonlocal first_holder
+            if "LOCK orders IN ROW EXCLUSIVE MODE" in sql:
+                if first_holder is None:
+                    first_holder = proc
+                elif proc is not first_holder:
+                    sql = sql.replace("ROW EXCLUSIVE MODE", "ACCESS SHARE MODE")
+            return exchange(proc, sql, **kwargs)
+
+        with patch.object(rehearsal, "exchange", omit_second_writer):
+            with self.assertRaisesRegex(RuntimeError, "waiting for writers before validation"):
+                rehearsal.rehearse(compare_indexes=True)
 
     def test_ordinary_lock_wait_cannot_pass_as_concurrent_build(self):
         with patch.object(rehearsal, "CONCURRENT_DDL", rehearsal.INDEX_DDL):

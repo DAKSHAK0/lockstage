@@ -128,27 +128,34 @@ of migration duration or production latency.
 python3 rehearsal.py --disposable-only --compare-indexes
 ```
 
-This standalone scenario runs both probes on the same 1,000 synthetic rows.
-It includes its own writer and skips the ALTER scenario. Compare
-`reader.elapsed_ms`, `writer.elapsed_ms` and `blocked_by_migration` under
-`ordinary` and `concurrent` in the JSON.
+This scenario uses the same 1,000 synthetic rows for both builds. It
+includes its own writer and skips the ALTER scenario. Read `ordinary` for
+the baseline and `concurrent.phases` for three observations of one build.
+The original `concurrent.reader` and `concurrent.writer` fields still refer
+to the first wait.
 
-| Observed phase | Lock on orders | Read | Update |
+| Observed phase | Index state | Lookup | Probe update |
 | --- | --- | --- | --- |
-| Ordinary build finished, transaction open | ShareLock | Returns pending | Waits until rollback |
-| Concurrent build waiting for an earlier writer | ShareUpdateExclusiveLock | Returns pending | Returns sent before the build proceeds |
+| Ordinary build finished, transaction open | Uncommitted | Returns pending | Waits for rollback |
+| Concurrent, waiting for writers before build | Not ready | Returns pending | Returns sent |
+| Concurrent, waiting for writers before validation | Ready, invalid | Returns pending | Returns sent |
+| Concurrent, waiting for old snapshots after validation | Ready, invalid | Returns pending | Returns sent |
 
-A separate transaction holds a writer's table lock to make the concurrent
-phase observable. The lab checks the same builder PID, blocker, lock and
-`pg_stat_progress_create_index` phase before and after the probes. Then it
-releases that transaction, checks the completed index is valid and ready,
-and drops it. Both updates roll back. The lab checks for leftover locks
-and reads the original order again.
+Two transactions take writer locks in sequence. While the second holds up
+validation, a repeatable-read transaction takes a snapshot. That snapshot
+keeps the builder waiting after validation. Each probe update rolls back.
+The lab confirms the phase, builder, index, blocking PID and table lock
+before and after each pair of probes. Missing evidence fails the run.
 
-These timings include client startup and coordination. The ordinary writer
-also waits through the read. This compares lock compatibility in two
-specific phases. It cannot rank build speed or predict production latency,
-and other phases of a concurrent build can still wait.
+`index_ready` means writes maintain the index. PostgreSQL can still keep it
+out of query plans until `index_valid` becomes true. After releasing the last
+snapshot the lab checks both flags, drops the index, checks for leftover
+client locks and reads the original order again.
+
+The waits bracket validation. The probes do not sample the validation scan
+itself. Compare `blocked_by_migration` and `elapsed_ms` for the reader and
+writer in each phase. Client startup, coordination and rollback checks
+affect timings. They cannot rank build speed or predict production latency.
 
 ## Read while an update waits
 
