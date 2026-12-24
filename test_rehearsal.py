@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -138,7 +139,18 @@ class Smoke(unittest.TestCase):
         self.assertEqual(writer["result"], "sent")
         self.assertTrue(writer["rollback_verified"])
 
-    def test_writer_timeout_recovers_before_cluster_teardown(self):
+    def run_writer_timeout(self, *, retain_lock=False, json_errors=False):
+        argv = ["cli", "--disposable-only", "--with-writer"]
+        if json_errors:
+            argv.append("--json-errors")
+        rollback = rehearsal.release_index
+
+        def release_index(holder):
+            rollback(holder)
+            if retain_lock:
+                # A real compatible lock leaves the fresh read possible but cleanup incomplete.
+                rehearsal.exchange(holder, "BEGIN; LOCK orders IN ACCESS SHARE MODE; SELECT 1")
+
         # Keep the index lock until the real writer exits, without a sleep race.
         launch, measure = subprocess.Popen, rehearsal.measure
         writers = []
@@ -158,16 +170,34 @@ class Smoke(unittest.TestCase):
         with (patch.object(rehearsal, "LOCK_TIMEOUT_MS", 1000),
               patch.object(subprocess, "Popen", capture_writer),
               patch.object(rehearsal, "measure", read_then_wait),
-              patch.object(rehearsal, "release_index", wraps=rehearsal.release_index) as release,
-              patch.object(rehearsal, "verify_cleanup", wraps=rehearsal.verify_cleanup) as check):
-            with self.assertRaises(TimeoutError) as failure:
-                rehearsal.rehearse(with_writer=True)
+              patch.object(rehearsal, "release_index", wraps=release_index) as release,
+              patch.object(rehearsal, "verify_cleanup", wraps=rehearsal.verify_cleanup) as check,
+              patch.object(sys, "argv", argv),
+              patch.object(sys, "stdout", io.StringIO()) as out,
+              patch.object(sys, "stderr", io.StringIO()) as err):
+            self.assertEqual(rehearsal.main(), 1)
             release.assert_called_once()
             check.assert_called_once()
         self.assertEqual(len(writers), 1)
-        self.assertIn(rehearsal.WRITE, str(failure.exception))
-        self.assertIn("1000 ms lock timeout", str(failure.exception))
-        self.assertIn("Fresh lookup returned pending", str(failure.exception))
+        self.assertIn(rehearsal.WRITE, err.getvalue())
+        self.assertIn("1000 ms lock timeout", err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    def test_writer_timeout_recovers_before_cluster_teardown(self):
+        output, error = self.run_writer_timeout()
+        self.assertEqual(output, "")
+        self.assertIn("Fresh lookup returned pending", error)
+
+    def test_writer_timeout_json_distinguishes_cleanup_failure(self):
+        for retained, expected in ((False, "verified"), (True, "failed")):
+            with self.subTest(retained=retained):
+                output, error = self.run_writer_timeout(retain_lock=retained, json_errors=True)
+                self.assertEqual(json.loads(output), {
+                    "schema_version": 1, "error": "writer_lock_timeout",
+                    "writer_cleanup": expected,
+                })
+                if retained:
+                    self.assertIn("AccessShareLock", error)
 
     def test_compatible_read_cannot_pass_as_blocked_writer(self):
         with patch.object(rehearsal, "WRITE", "SELECT pg_backend_pid(), 'sent'"):

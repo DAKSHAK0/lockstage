@@ -203,6 +203,19 @@ def release_index(holder):
         raise RuntimeError("index control left an index or table lock after rollback")
 
 
+class WriterTimeout(TimeoutError):
+    """Preserve the timeout cause independently of the recovery check."""
+
+    def __init__(self, message, code, cleanup):
+        super().__init__(message)
+        self.code = code
+        self.cleanup = cleanup
+
+
+class WriterCleanupError(RuntimeError):
+    """The writer scenario could not verify index rollback or cleanup."""
+
+
 def read_during_write_wait(args, env, holder):
     # Read live lock state from the holder. SQL text alone cannot establish a wait.
     wait_sql = """
@@ -234,7 +247,10 @@ def read_during_write_wait(args, env, holder):
                 same_wait = json.loads(exchange(holder, wait_sql, timeout=2)) == wait
             # A disappearing wait may mean PostgreSQL canceled the UPDATE.
             # Collect the writer diagnostic before deciding why the wait ended.
-            release_index(holder)
+            try:
+                release_index(holder)
+            except (OSError, RuntimeError) as exc:
+                raise WriterCleanupError(str(exc)) from exc
             try:
                 output, error = writer.communicate(timeout=3)
             except sp.TimeoutExpired:
@@ -247,19 +263,21 @@ def read_during_write_wait(args, env, holder):
 
     failure = None
     if client_timeout:
+        code = "writer_client_timeout"
         failure = "Writer client did not finish within 3 s after index rollback."
     elif writer.returncode and "due to lock timeout" in error:
+        code = "writer_lock_timeout"
         failure = f"PostgreSQL canceled {WRITE} after a {LOCK_TIMEOUT_MS} ms lock timeout."
     try:
         verify_cleanup(args, env)
     except (OSError, RuntimeError) as exc:
         if failure:
-            raise RuntimeError(f"{failure} Cleanup failed: {exc}") from exc
-        raise
+            raise WriterTimeout(f"{failure} Cleanup failed: {exc}", code, "failed") from exc
+        raise WriterCleanupError(str(exc)) from exc
     if failure:
-        raise TimeoutError(
+        raise WriterTimeout(
             f"{failure} Index rollback verified. No client locks remain. "
-            "Fresh lookup returned pending."
+            "Fresh lookup returned pending.", code, "verified"
         )
     if not wait:
         raise RuntimeError("could not confirm the index blocked the writer")
@@ -349,6 +367,8 @@ def main():
                         help="run a fixed SET LOCAL after ALTER to show attribution limits")
     parser.add_argument("--with-writer", action="store_true",
                         help="read order 42 while an UPDATE waits on the index lock")
+    parser.add_argument("--json-errors", action="store_true",
+                        help="also emit a JSON error on stdout for exit 1")
     options = parser.parse_args()
     if options.check_tools and options.with_writer:
         parser.error("--with-writer requires --disposable-only")
@@ -362,6 +382,14 @@ def main():
         print(json.dumps(report, indent=2))
     except (OSError, RuntimeError, sp.SubprocessError, ValueError) as exc:
         action = "Tool check" if options.check_tools else "Rehearsal"
+        if options.json_errors:
+            code = "tool_check_failed" if options.check_tools else "rehearsal_failed"
+            cleanup = "unknown"
+            if isinstance(exc, WriterTimeout):
+                code, cleanup = exc.code, exc.cleanup
+            elif isinstance(exc, WriterCleanupError):
+                code, cleanup = "writer_cleanup_failed", "failed"
+            print(json.dumps(dict(schema_version=1, error=code, writer_cleanup=cleanup)))
         print(f"{action} failed: {exc}", file=sys.stderr)
         return 1
     return 0

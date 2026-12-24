@@ -97,9 +97,31 @@ one update after a regular build, not `CREATE INDEX CONCURRENTLY`.
 
 If PostgreSQL cancels the update on lock timeout, the lab rolls back the
 index transaction and checks for retained locks and a fresh `pending`
-lookup. It exits 1 with a diagnostic on stderr and no JSON report, even
+lookup. By default it exits 1 with a diagnostic on stderr and empty stdout, even
 when recovery succeeds. The timeout test waits for the writer process to
 exit under a one-second database lock timeout before releasing the index.
+
+### Handling writer failures in CI
+
+```sh
+python3 rehearsal.py --disposable-only --with-writer --json-errors > result.json
+```
+
+Exit 0 keeps the usual success report. Exit 1 still fails the job, even if
+rollback succeeds. With `--json-errors`, exit 1 also writes one object to
+stdout. For example, a writer canceled by PostgreSQL after waiting for a
+lock can return
+
+```json
+{"schema_version": 1, "error": "writer_lock_timeout", "writer_cleanup": "verified"}
+```
+
+`verified` means the index rollback, lock check and fresh lookup passed.
+If the recovery check fails, the same timeout code carries `"failed"`.
+A client deadline uses `writer_client_timeout`. A cleanup failure without
+a confirmed timeout uses `writer_cleanup_failed`. Other runtime errors use
+`rehearsal_failed` or `tool_check_failed` with `writer_cleanup` set to
+`unknown`. Diagnostics stay on stderr. Invalid arguments exit 2 without JSON.
 
 ## When the last statement is misleading
 
