@@ -13,7 +13,13 @@ import rehearsal
 
 class Guard(unittest.TestCase):
     def test_reject_before_launch(self):
-        for flags in (["--compare-indexes"], ["--check-tools", "--compare-indexes"],
+        for flags in (["--timeline", "add-column"], ["--check-tools", "--timeline", "create-index"],
+                      ["--disposable-only", "--timeline", "DROP TABLE orders"],
+                      ["--disposable-only", "--timeline", "add-column", "--hold-ms", "-1"],
+                      ["--disposable-only", "--timeline", "add-column", "--hold-ms", "1001"],
+                      ["--disposable-only", "--hold-ms", "50"],
+                      ["--disposable-only", "--timeline", "create-index", "--compare-indexes"],
+                      ["--compare-indexes"], ["--check-tools", "--compare-indexes"],
                       ["--disposable-only", "--compare-indexes", "--with-writer"],
                       [], ["--disp"], ["--with-follow-up"],
                       ["--check-tools", "--with-follow-up"],
@@ -122,6 +128,45 @@ class Smoke(unittest.TestCase):
         self.assertIn("deliberately waited 250 ms", migration["explanation"])
         self.assertIn(report["query"], migration["explanation"])
         self.assertIn(str(report["lock_timeout_ms"]), migration["explanation"])
+
+    def test_timeline_records_waits_and_ordered_observations(self):
+        for scenario, delay in (("add-column", 0), ("create-index", 1000)):
+            with self.subTest(scenario=scenario):
+                run = subprocess.run(
+                    [sys.executable, rehearsal.__file__, "--disposable-only", "--timeline",
+                     scenario, "--hold-ms", str(delay)], capture_output=True, text=True,
+                    timeout=60, check=True)
+                report = json.loads(run.stdout)
+                events = [row["event"] for row in report["timeline"]]
+                times = [row["at_ms"] for row in report["timeline"]]
+                self.assertEqual(times, sorted(times))
+                self.assertEqual(events[-1], "cleanup_verified")
+                self.assertEqual(report["hold_ms"], delay)
+                self.assertTrue(report["cleanup_verified"])
+                reader, writer = report["reader"], report["writer"]
+                self.assertEqual(reader["result"], "pending")
+                self.assertEqual(writer["result"], "sent")
+                self.assertTrue(writer["rolled_back"])
+                self.assertEqual(writer["blocker_pid"], report["migration_pid"])
+                self.assertEqual(writer["requested"], "RowExclusiveLock")
+                self.assertGreaterEqual(writer["observed_wait_ms"], delay)
+                rollback = events.index("ddl_rollback_confirmed")
+                self.assertLess(events.index("waits_reconfirmed"), rollback)
+                self.assertLess(rollback, events.index("writer_result_checked"))
+                if scenario == "add-column":
+                    self.assertEqual(reader["blocker_pid"], report["migration_pid"])
+                    self.assertTrue(reader["blocked_by_migration"])
+                    self.assertGreaterEqual(reader["observed_wait_ms"], 0)
+                    self.assertLess(rollback, events.index("reader_result_checked"))
+                else:
+                    self.assertFalse(reader["blocked_by_migration"])
+                    self.assertIsNone(reader["observed_wait_ms"])
+                    self.assertLess(events.index("reader_result_checked"), rollback)
+
+    def test_timeline_requires_matching_lock_evidence(self):
+        with patch.object(rehearsal, "DDL", rehearsal.INDEX_DDL):
+            with self.assertRaisesRegex(RuntimeError, "could not confirm RowExclusiveLock"):
+                rehearsal.rehearse(timeline="add-column", hold_ms=1000)
 
     def test_compare_indexes(self):
         run = subprocess.run(

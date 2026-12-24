@@ -40,6 +40,52 @@ A successful run exits 0 and emits a single JSON object.
 Invalid flags exit 2. A failed rehearsal exits 1 with a diagnostic on stderr.
 Check the exit code before consuming the report.
 
+## Before and after a longer transaction
+
+Lockstage shows which synthetic reads and writes wait on a PostgreSQL
+migration and measures how long those waits can be confirmed.
+
+Run the same built-in migration twice, changing only how long the lab
+keeps the transaction open after observing the locks. Then try a different
+lock mode with the same hold.
+
+```sh
+python3 rehearsal.py --disposable-only --timeline add-column --hold-ms 0
+python3 rehearsal.py --disposable-only --timeline add-column --hold-ms 500
+python3 rehearsal.py --disposable-only --timeline create-index --hold-ms 500
+```
+
+| Built-in scenario | Reader | Writer |
+| --- | --- | --- |
+| add-column | Waits for the ALTER transaction | Waits for the ALTER transaction |
+| create-index | Returns pending before rollback | Waits for the index transaction |
+
+The lab starts the writer first, verifies its wait, then starts the reader.
+The timeline records when the controller **observed** each event. The
+order of result checks does not tell you which backend finished first.
+The writer's `sent` value comes from `UPDATE ... RETURNING`. Its transaction
+rolls back and a fresh lookup must return `pending`.
+
+Compare `reader.observed_wait_ms` and `writer.observed_wait_ms`. These are
+lower bounds rounded down between matching lock observations, including
+the intentional hold. A zero can mean a confirmed wait shorter than a
+millisecond between probes. A null means the read finished under the index
+lock. The lab checks the backend IDs, lock modes, relation, blocker and
+wait start. Elapsed time alone cannot establish blocking.
+
+`--hold-ms` accepts integers from 0 to 1000 and defaults to 250. The
+timeline runs separately from the other scenarios. It accepts only the
+two named migrations and no SQL files or connection strings.
+
+### Where this fits
+
+[Eugene's documentation](https://kaveland.no/eugene/) describes SQL syntax
+tree checks with `eugene lint` and lock inspection while running migration
+scripts with `eugene trace`. Lockstage uses fixed migrations to show what
+a reader and writer actually experience under controlled contention.
+Use these measurements to understand the example, never to certify a
+production migration.
+
 ## Reading the result
 
 [Sample JSON](sample.json) was captured on PostgreSQL 16.2.

@@ -1,4 +1,4 @@
-"""Rehearse one DDL lock against a synthetic order lookup."""
+"""Rehearse fixed PostgreSQL migrations against synthetic readers and writers."""
 import argparse
 import json
 import os
@@ -10,7 +10,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 LOCK_TIMEOUT_MS = 4000
 HOLD_MS = 250
@@ -382,13 +382,128 @@ def concurrent_index(args, env, holder):
                 index_valid_before_drop=True, cleanup_verified=True)
 
 
-def rehearse(*, with_follow_up=False, with_writer=False, compare_indexes=False):
+@contextmanager
+def timeline_client(args, env, commands):
+    cmd = args + [item for sql in commands for item in ("-c", sql)]
+    with sp.Popen(cmd, env=env, stdout=sp.PIPE, text=True) as client:
+        try:
+            yield client
+        finally:
+            if client.poll() is None:
+                # The holder rolls back first so the writer can finish its own rollback.
+                try:
+                    client.communicate(timeout=2)
+                except sp.TimeoutExpired:
+                    client.kill()
+
+
+def timeline_wait(holder, requested, held, client, deadline):
+    # Both modes come from the built-in scenario, never user SQL.
+    sql = f"""
+        SELECT COALESCE((
+            SELECT json_build_object('pid', w.pid, 'blocker_pid', h.pid,
+                   'requested', w.mode, 'held', h.mode, 'since', w.waitstart)
+            FROM pg_locks w JOIN pg_locks h
+              ON w.database = h.database AND w.relation = h.relation
+            WHERE w.relation = 'orders'::regclass AND w.locktype = 'relation'
+              AND w.mode = '{requested}' AND NOT w.granted AND w.waitstart IS NOT NULL
+              AND h.mode = '{held}' AND h.granted AND h.pid = pg_backend_pid()
+              AND h.pid = ANY(pg_blocking_pids(w.pid))
+        ), 'null'::json)
+    """
+    while client.poll() is None and (remaining := deadline - time.monotonic()) > 0:
+        observed = json.loads(exchange(holder, sql, timeout=remaining))
+        if observed:
+            return observed
+        time.sleep(.01)
+    raise RuntimeError(f"could not confirm {requested} waiting on {held}")
+
+
+def run_timeline(args, env, holder, scenario, hold_ms):
+    alter = scenario == "add-column"
+    sql, held = (DDL, "AccessExclusiveLock") if alter else (INDEX_DDL, "ShareLock")
+    events = []
+    start = time.monotonic_ns()
+
+    def record(event):
+        events.append(dict(at_ms=(time.monotonic_ns() - start) // 1_000_000, event=event))
+
+    def launch(clients, *commands):
+        return clients.enter_context(timeline_client(args, env, commands))
+
+    def finish(client, expected):
+        output, _ = client.communicate(timeout=2)
+        if client.returncode or output.strip() != expected:
+            raise RuntimeError("timeline client failed or returned unexpected data")
+
+    blocker = int(exchange(holder, f"BEGIN; {sql}; SELECT pg_backend_pid()"))
+    record("ddl_completed")
+    deadline = time.monotonic() + 2
+    try:
+        with ExitStack() as clients:
+            try:
+                writer = launch(clients, "BEGIN", WRITE, "ROLLBACK")
+                write = timeline_wait(holder, "RowExclusiveLock", held, writer, deadline)
+                observed = [(writer, write, time.monotonic_ns())]
+                record("writer_wait_observed")
+                reader = launch(clients, "SELECT pg_backend_pid()", LOOKUP)
+                if alter:
+                    read = timeline_wait(holder, "AccessShareLock", held, reader, deadline)
+                    observed.append((reader, read, time.monotonic_ns()))
+                    record("reader_wait_observed")
+                else:
+                    output, _ = reader.communicate(timeout=max(0, deadline - time.monotonic()))
+                    if reader.returncode or output.splitlines()[1:] != ["pending"]:
+                        raise RuntimeError("timeline read failed under the index lock")
+                    read = dict(pid=int(output.splitlines()[0]), observed_wait_ms=None)
+                    record("reader_result_checked")
+
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("timeline probes exceeded the 2 s observation window")
+                record("hold_started")
+                time.sleep(hold_ms / 1000)
+                # Round down the interval strictly inside two observations of
+                # the same uninterrupted wait. Never include client startup.
+                end = time.monotonic_ns()
+                confirm_by = time.monotonic() + .5
+                for client, evidence, since in observed:
+                    current = timeline_wait(holder, evidence["requested"], held, client, confirm_by)
+                    if current != evidence:
+                        raise RuntimeError("lock wait changed during timeline")
+                    evidence.pop("since")
+                    evidence["observed_wait_ms"] = (end - since) // 1_000_000
+                record("waits_reconfirmed")
+            finally:
+                exchange(holder, "ROLLBACK; SELECT 1")
+            record("ddl_rollback_confirmed")
+            if alter:
+                finish(reader, f"{read['pid']}\npending")
+                record("reader_result_checked")
+            finish(writer, f"{write['pid']}|sent")
+            record("writer_result_checked")
+
+    finally:
+        verify_cleanup(args, env)
+    record("cleanup_verified")
+    return dict(schema_version=1, scenario=scenario, migration_sql=sql, migration_pid=blocker,
+                hold_ms=hold_ms, lock_timeout_ms=LOCK_TIMEOUT_MS, timeline=events,
+                reader=dict(read, sql=LOOKUP, result="pending", blocked_by_migration=alter),
+                writer=dict(write, sql=WRITE, result="sent", blocked_by_migration=True,
+                            rolled_back=True),
+                cleanup_verified=True)
+
+
+def rehearse(*, with_follow_up=False, with_writer=False, compare_indexes=False,
+             timeline=None, hold_ms=HOLD_MS):
     statements = (DDL, FOLLOW_UP) if with_follow_up else (DDL,)
     with cluster() as (args, env):
         sp.run(args + ["-c", SEED], env=env, check=True, timeout=10)
-        control = measure(args, env)
+        if not timeline:
+            control = measure(args, env)
         with sp.Popen(args, env=env, stdin=sp.PIPE, stdout=sp.PIPE, text=True) as holder:
             try:
+                if timeline:
+                    return run_timeline(args, env, holder, timeline, hold_ms)
                 index = index_control(args, env, holder, with_writer=with_writer or compare_indexes)
                 if compare_indexes:
                     ordinary = dict(migration_sql=INDEX_DDL, held=index["held"],
@@ -450,7 +565,15 @@ def main():
                         help="also emit a JSON error on stdout for exit 1")
     parser.add_argument("--compare-indexes", action="store_true",
                         help="compare reads and writes with ordinary and concurrent index creation")
+    parser.add_argument("--timeline", choices=["add-column", "create-index"],
+                        help="trace a fixed migration against one reader and one writer")
+    parser.add_argument("--hold-ms", type=int, help="extra timeline hold in ms (0-1000, default 250)")
     options = parser.parse_args()
+    if options.timeline and (options.check_tools or options.with_writer or options.with_follow_up
+                             or options.compare_indexes):
+        parser.error("--timeline requires --disposable-only and runs its own scenario")
+    if options.hold_ms is not None and (not options.timeline or not 0 <= options.hold_ms <= 1000):
+        parser.error("--hold-ms requires --timeline and a value from 0 to 1000")
     if options.compare_indexes and (options.check_tools or options.with_writer or options.with_follow_up):
         parser.error("--compare-indexes requires --disposable-only and runs its own reader and writer")
     if options.check_tools and options.with_writer:
@@ -462,7 +585,8 @@ def main():
             print(json.dumps(check_tools(), indent=2))
             return 0
         report = rehearse(with_follow_up=options.with_follow_up, with_writer=options.with_writer,
-                          compare_indexes=options.compare_indexes)
+                          compare_indexes=options.compare_indexes, timeline=options.timeline,
+                          hold_ms=HOLD_MS if options.hold_ms is None else options.hold_ms)
         print(json.dumps(report, indent=2))
     except (OSError, RuntimeError, sp.SubprocessError, ValueError) as exc:
         action = "Tool check" if options.check_tools else "Rehearsal"
