@@ -1,4 +1,5 @@
 import io
+from html import unescape
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,9 @@ import rehearsal
 
 class Guard(unittest.TestCase):
     def test_reject_before_launch(self):
-        for flags in (["--timeline", "add-column"], ["--check-tools", "--timeline", "create-index"],
+        for flags in (["--disposable-only", "--html"],
+                      ["--disposable-only", "--compare-indexes", "--html", "--json-errors"],
+                      ["--timeline", "add-column"], ["--check-tools", "--timeline", "create-index"],
                       ["--disposable-only", "--timeline", "DROP TABLE orders"],
                       ["--disposable-only", "--timeline", "add-column", "--hold-ms", "-1"],
                       ["--disposable-only", "--timeline", "add-column", "--hold-ms", "1001"],
@@ -167,6 +170,37 @@ class Smoke(unittest.TestCase):
         with patch.object(rehearsal, "DDL", rehearsal.INDEX_DDL):
             with self.assertRaisesRegex(RuntimeError, "could not confirm RowExclusiveLock"):
                 rehearsal.rehearse(timeline="add-column", hold_ms=1000)
+
+    def test_offline_comparison_matches_embedded_data(self):
+        run = subprocess.run(
+            [sys.executable, rehearsal.__file__, "--disposable-only", "--compare-indexes", "--html"],
+            timeout=60, text=True, capture_output=True, check=True)
+        page = run.stdout
+        self.assertTrue(page.startswith("<!doctype html>"))
+        self.assertNotRegex(page.lower(), r"<script|(?:src|href)=|@import|url\(")
+        payload = page.split('<pre id="report">', 1)[1].split("</pre>", 1)[0]
+        report = json.loads(unescape(payload))
+        self.assertEqual(report["fixture"]["rows"], 1000)
+        self.assertTrue(report["fixture"]["postgres"].startswith("16."))
+        phases = [report["ordinary"], *report["concurrent"]["phases"]]
+        rows = page.split("<tbody>")[1].split("</tbody>")[0].split("<tr>")[1:]
+        self.assertEqual(len(rows), 4)
+        starts = [phase["probe_start_ms"] for phase in phases]
+        self.assertEqual(starts, sorted(starts))
+        for row, phase in zip(rows, phases, strict=True):
+            self.assertIn(phase["phase"], row)
+            self.assertIn(f"+{phase['probe_start_ms']:.2f} ms", row)
+            for name in ("reader", "writer"):
+                label = "Read" if name == "reader" else "Write"
+                cell = row.split(f'data-label="{label}"')[1].split("</td>")[0]
+                probe = phase[name]
+                self.assertIn("Blocked" if probe["blocked_by_migration"] else "Unblocked", cell)
+                self.assertIn(f"{probe['elapsed_ms']:.2f} ms", cell)
+
+        report["query"] = "</pre><script>alert('x')</script> &"
+        escaped = rehearsal.render_html(report)
+        self.assertNotIn("<script>", escaped)
+        self.assertIn("&lt;/pre&gt;&lt;script&gt;", escaped)
 
     def test_compare_indexes(self):
         run = subprocess.run(

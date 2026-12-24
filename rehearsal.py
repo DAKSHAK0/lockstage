@@ -12,6 +12,8 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 
+from index_report import render_html
+
 LOCK_TIMEOUT_MS = 4000
 HOLD_MS = 250
 PORT = "5432"
@@ -294,7 +296,7 @@ def read_during_write_wait(args, env, holder):
     return result
 
 
-def index_control(args, env, holder, *, with_writer):
+def index_control(args, env, holder, *, with_writer, origin=None):
     """Bracket the read with lock checks in the same uncommitted transaction."""
     held = """
         SELECT EXISTS (
@@ -305,7 +307,10 @@ def index_control(args, env, holder, *, with_writer):
     if exchange(holder, f"BEGIN; {INDEX_DDL}; {held}") != "t":
         raise RuntimeError("CREATE INDEX did not hold ShareLock on orders")
     if with_writer:
+        started = time.monotonic()
         result = read_during_write_wait(args, env, holder)
+        if origin is not None:
+            result["probe_start_ms"] = round((started - origin) * 1000, 2)
     else:
         result = measure(args, env)
         if exchange(holder, held) != "t":
@@ -316,7 +321,7 @@ def index_control(args, env, holder, *, with_writer):
     return result
 
 
-def probe_index_phase(args, env, build, gate, phase, ready):
+def probe_index_phase(args, env, build, gate, phase, ready, origin):
     progress = f"""
         SELECT json_build_object('builder_pid', p.pid, 'phase', p.phase,
                                  'held', l.mode, 'waiting_for_pid', p.current_locker_pid,
@@ -347,6 +352,7 @@ def probe_index_phase(args, env, build, gate, phase, ready):
     if evidence["index_ready"] != ready or evidence["index_valid"]:
         raise RuntimeError(f"unexpected index state during {phase}")
 
+    probe_start_ms = round((time.monotonic() - origin) * 1000, 2)
     reader = measure(args, env)
     start = time.monotonic()
     output = sp.check_output(args + ["-c", "BEGIN", "-c", WRITE, "-c", "ROLLBACK",
@@ -356,12 +362,12 @@ def probe_index_phase(args, env, build, gate, phase, ready):
     pid, status = update.split("|")
     if status != "sent" or restored != "pending" or observe() != evidence:
         raise RuntimeError(f"could not verify read, update and rollback during {phase}")
-    return dict(evidence, reader=reader,
+    return dict(evidence, reader=reader, probe_start_ms=probe_start_ms,
                 writer=dict(writer_pid=int(pid), result=status, elapsed_ms=elapsed,
                             blocked_by_migration=False, rollback_verified=True))
 
 
-def concurrent_index(args, env, holder):
+def concurrent_index(args, env, holder, origin):
     writer_lock = "BEGIN; LOCK orders IN ROW EXCLUSIVE MODE; SELECT pg_backend_pid()"
     snapshot = ("BEGIN ISOLATION LEVEL REPEATABLE READ; "
                 "SELECT pg_backend_pid() FROM orders WHERE id = 1")
@@ -374,17 +380,17 @@ def concurrent_index(args, env, holder):
           sp.Popen(args + ["-c", CONCURRENT_DDL], env=env, stdout=sp.DEVNULL) as build):
         try:
             before_build = probe_index_phase(
-                args, env, build, first, "waiting for writers before build", False)
+                args, env, build, first, "waiting for writers before build", False, origin)
             next_writer = int(exchange(second, writer_lock))
             exchange(holder, release)
             holder_active = False
             before_validation = probe_index_phase(
-                args, env, build, next_writer, "waiting for writers before validation", True)
+                args, env, build, next_writer, "waiting for writers before validation", True, origin)
             old_snapshot = int(exchange(holder, snapshot))
             holder_active = True
             exchange(second, release)
             after_validation = probe_index_phase(
-                args, env, build, old_snapshot, "waiting for old snapshots", True)
+                args, env, build, old_snapshot, "waiting for old snapshots", True, origin)
             phases = [before_build, before_validation, after_validation]
             if len({(p["builder_pid"], p["index_oid"]) for p in phases}) != 1:
                 raise RuntimeError("concurrent index identity changed between phases")
@@ -447,7 +453,11 @@ def timeline_wait(holder, requested, held, client, deadline):
         ), 'null'::json)
     """
     while client.poll() is None and (remaining := deadline - time.monotonic()) > 0:
-        observed = json.loads(exchange(holder, sql, timeout=remaining))
+        try:
+            observed = json.loads(exchange(holder, sql, timeout=remaining))
+        except TimeoutError as exc:
+            # The final query can consume the rest of the observation window.
+            raise RuntimeError(f"could not confirm {requested} waiting on {held}: {exc}") from exc
         if observed:
             return observed
         time.sleep(.01)
@@ -539,17 +549,25 @@ def rehearse(*, with_follow_up=False, with_writer=False, compare_indexes=False,
             try:
                 if timeline:
                     return run_timeline(args, env, holder, timeline, hold_ms)
-                index = index_control(args, env, holder, with_writer=with_writer or compare_indexes)
+                origin = time.monotonic() if compare_indexes else None
+                index = index_control(args, env, holder, with_writer=with_writer or compare_indexes,
+                                      origin=origin)
                 if compare_indexes:
                     ordinary = dict(migration_sql=INDEX_DDL, held=index["held"],
-                                    phase="after build before rollback",
+                                    phase="after build before rollback", probe_start_ms=index["probe_start_ms"],
                                     writer=index["writer"], cleanup_verified=True)
                     ordinary["reader"] = {
                         k: index[k] for k in ("result", "elapsed_ms", "blocked_by_migration")
                     }
+                    concurrent = concurrent_index(args, env, holder, origin)
+                    fixture = json.loads(exchange(holder, """
+                        SELECT json_build_object('postgres', current_setting('server_version'),
+                                                 'rows', count(*)) FROM orders
+                    """))
                     return dict(schema_version=1, scenario="compare_indexes", query=LOOKUP,
+                                fixture=fixture, lock_timeout_ms=LOCK_TIMEOUT_MS,
                                 update=WRITE, control=control, ordinary=ordinary,
-                                concurrent=concurrent_index(args, env, holder))
+                                concurrent=concurrent)
                 pid = int(exchange(holder, "BEGIN; SELECT pg_backend_pid()"))
                 # A psql acknowledgement leaves the last server-side statement intact.
                 for statement in statements:
@@ -603,7 +621,11 @@ def main():
     parser.add_argument("--timeline", choices=["add-column", "create-index"],
                         help="trace a fixed migration against one reader and one writer")
     parser.add_argument("--hold-ms", type=int, help="extra timeline hold in ms (0-1000, default 250)")
+    parser.add_argument("--html", action="store_true",
+                        help="write a standalone index comparison to stdout instead of JSON")
     options = parser.parse_args()
+    if options.html and (not options.compare_indexes or options.json_errors):
+        parser.error("--html requires --compare-indexes and cannot use --json-errors")
     if options.timeline and (options.check_tools or options.with_writer or options.with_follow_up
                              or options.compare_indexes):
         parser.error("--timeline requires --disposable-only and runs its own scenario")
@@ -622,7 +644,7 @@ def main():
         report = rehearse(with_follow_up=options.with_follow_up, with_writer=options.with_writer,
                           compare_indexes=options.compare_indexes, timeline=options.timeline,
                           hold_ms=HOLD_MS if options.hold_ms is None else options.hold_ms)
-        print(json.dumps(report, indent=2))
+        print(render_html(report) if options.html else json.dumps(report, indent=2))
     except (OSError, RuntimeError, sp.SubprocessError, ValueError) as exc:
         action = "Tool check" if options.check_tools else "Rehearsal"
         if options.json_errors:

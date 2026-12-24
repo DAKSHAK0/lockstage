@@ -36,7 +36,7 @@ database. Each tool must report PostgreSQL 16 within three seconds. Minor
 versions may differ. Passing this check does not guarantee cluster startup.
 The rehearsal repeats the check before creating its temporary directory.
 
-A successful run exits 0 and emits a single JSON object.
+A successful run exits 0 and emits a single JSON object by default.
 Invalid flags exit 2. A failed rehearsal exits 1 with a diagnostic on stderr.
 Check the exit code before consuming the report.
 
@@ -156,6 +156,27 @@ The waits bracket validation. The probes do not sample the validation scan
 itself. Compare `blocked_by_migration` and `elapsed_ms` for the reader and
 writer in each phase. Client startup, coordination and rollback checks
 affect timings. They cannot rank build speed or predict production latency.
+
+### Save an offline comparison
+
+```sh
+python3 rehearsal.py --disposable-only --compare-indexes --html > comparison.html
+```
+
+After exit 0, open `comparison.html` in a browser. The single file contains
+the four observations in order, PostgreSQL version, fixture size, SQL,
+cleanup results, measurement limits and expandable JSON from the same run.
+It uses no scripts, network resources or server. The concurrent summary in
+the JSON repeats the first phase for compatibility and is counted only once.
+
+Each `probe_start_ms` marks the start of a probe pair relative to the start
+of the comparison after the baseline read. The ordinary writer starts
+first. In each concurrent phase the reader starts first. These offsets
+are observation times, not phase durations.
+
+`--html` requires `--compare-indexes` and cannot be combined with
+`--json-errors`. A failed rehearsal leaves stdout empty. Check the exit
+status before using a redirected file.
 
 ## Read while an update waits
 
