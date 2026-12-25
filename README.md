@@ -95,6 +95,19 @@ and cleanup verification. Expand the SQL and JSON to inspect the evidence.
 To reuse an existing `--compare-timeouts` JSON file, substitute its path
 for `sample-timeouts.json` in the first command.
 
+## Rehearse a duplicate-key index failure
+
+```sh
+python3 duplicate_index_demo.py --disposable-only
+```
+
+On a fresh PostgreSQL 16 cluster, both unique-index builds fail with
+SQLSTATE `23505` on duplicate data. The ordinary build leaves no index;
+the concurrent build leaves an invalid index in the catalog. The demo
+removes that index, corrects synthetic data and verifies a valid retry in
+both cases. This demonstrates catalog state, not a production cleanup
+procedure. The demo cannot accept a database URL or run on your data.
+
 ## Before and after a longer transaction
 
 Lockstage shows which synthetic reads and writes wait on a PostgreSQL

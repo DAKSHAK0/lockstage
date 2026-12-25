@@ -193,6 +193,22 @@ class SavedComparison(unittest.TestCase):
 
 
 class Smoke(unittest.TestCase):
+    def test_duplicate_unique_index_failure_and_retry(self):
+        demo = Path(rehearsal.__file__).with_name("duplicate_index_demo.py")
+        command = [sys.executable, str(demo)]
+        guarded = subprocess.run(command, timeout=8, capture_output=True, text=True)
+        self.assertEqual(guarded.returncode, 2)
+        self.assertEqual(guarded.stdout, "")
+        self.assertIn("--disposable-only", guarded.stderr)
+        live = subprocess.run(command + ["--disposable-only"], timeout=75,
+                              capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(live.stdout), {
+            "ordinary": {"sqlstate": "23505", "after_failure": "absent",
+                         "after_retry": "valid"},
+            "concurrent": {"sqlstate": "23505", "after_failure": "invalid",
+                           "after_retry": "valid"},
+        })
+
     def test_timeout_html_matches_live_observations(self):
         page = subprocess.run(
             [sys.executable, rehearsal.__file__, "--disposable-only", "--compare-timeouts", "--html"],
